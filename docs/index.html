@@ -43,7 +43,7 @@ footer{margin-top:3em;border-top:1px solid var(--line);padding-top:12px}
 
 <p class="intro">timeOS is a Linux system that keeps the history of your files. The kernel records changes, so if you delete or overwrite something you can get it back with <code>undo</code>.</p>
 <p>It is a personal project. It uses Linux 7.3 with a time machine patch, KDE Plasma, packages built from Void Linux, and its own package manager, <code>tpm</code>.</p>
-<div class="get"><a class="btn" href="#download">Download the ISO</a><span class="meta">2.4 GB · x86_64 · early release</span></div>
+<div class="get"><a class="btn" href="#download">Download the ISO</a><span class="meta">1.9 GB · x86_64 · early release</span></div>
 
 <figure>
 <img class="shot" src="desktop.png" width="1024" height="768" alt="KDE Plasma desktop with the timeOS installer open">
@@ -51,11 +51,11 @@ footer{margin-top:3em;border-top:1px solid var(--line);padding-top:12px}
 </figure>
 
 <h2 id="download">Download</h2>
-<p><a href="https://pub-7dd6e3d0ac2d456ebe728136e10e2fe7.r2.dev/iso/timeos-2026.12.17.iso">timeos-2026.12.17.iso</a> (2.4 GB, x86_64, BIOS or UEFI). Older and newer versions are listed under <a href="https://github.com/XSamuraiCoder/timeOS/releases">releases</a>.</p>
+<p><a href="https://github.com/XSamuraiCoder/timeOS/releases/download/v2026.12.18-9/timeos-2026.12.18.iso">timeos-2026.12.18.iso</a> (1.9 GB, x86_64, BIOS or UEFI). Older and newer versions are listed under <a href="https://github.com/XSamuraiCoder/timeOS/releases">releases</a>.</p>
 <pre>SHA-256:
-baa19b19f1b04f1f6842ca83a4a3679cd3e169f0b5b33703d2e5eb96b08ba789</pre>
+dddcfbfe4bd8ef9772819b6c0cd223bcbfc97ec2a92dcaabb22505827d6a5dfb</pre>
 <p>Write it to a USB stick. This erases the stick, so check that <code>/dev/sdX</code> is the right device.</p>
-<pre>sudo dd if=timeos-2026.12.17.iso of=/dev/sdX bs=4M status=progress conv=fsync</pre>
+<pre>sudo dd if=timeos-2026.12.18.iso of=/dev/sdX bs=4M status=progress conv=fsync</pre>
 <p>Turn Secure Boot off; nothing is signed.</p>
 <p class="note"><b>This release is early.</b> I have only booted it in a virtual machine, as far as the desktop and installer. Installing from it and running it on real hardware have not been tested. Back up anything you care about.</p>
 

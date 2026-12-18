@@ -5,13 +5,13 @@ its own package manager (`tpm`), and the KDE Plasma desktop. Built from Void Lin
 
 ## Download
 
-**[timeos-2026.12.17.iso](https://pub-7dd6e3d0ac2d456ebe728136e10e2fe7.r2.dev/iso/timeos-2026.12.17.iso)** (2.4 GB, x86_64, BIOS or UEFI)
+**[timeos-2026.12.18.iso](https://github.com/XSamuraiCoder/timeOS/releases/download/v2026.12.18-9/timeos-2026.12.18.iso)** (1.9 GB, x86_64, BIOS or UEFI)
 
-    SHA-256  baa19b19f1b04f1f6842ca83a4a3679cd3e169f0b5b33703d2e5eb96b08ba789
+    SHA-256  dddcfbfe4bd8ef9772819b6c0cd223bcbfc97ec2a92dcaabb22505827d6a5dfb
 
 Write it to a USB stick (this erases the stick; replace `/dev/sdX`):
 
-    sudo dd if=timeos-2026.12.17.iso of=/dev/sdX bs=4M status=progress conv=fsync
+    sudo dd if=timeos-2026.12.18.iso of=/dev/sdX bs=4M status=progress conv=fsync
 
 Turn Secure Boot off: the boot loader and kernel are not signed.
 The live system opens with the installer and a repair tool on the desktop, and saves nothing.
