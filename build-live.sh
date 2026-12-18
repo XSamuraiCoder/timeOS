@@ -63,6 +63,7 @@ pack() { tool "$1" "mksquashfs /mnt /out/$2 -noappend -comp $comp -quiet -no-pro
 
 # the slow part, so it is only packed again when something in the root filesystem changed since the last time
 system_sfs() {
+if [ -n "${KEEP_SYSTEM_SFS:-}" ] && [ -f "$OUT/system.sfs" ]; then echo "== system.sfs (kept: KEEP_SYSTEM_SFS)"; return 0; fi
 if [ -z "$only" ]; then
   if [ -z "${force:-}" ] && [ -f "$OUT/system.sfs" ] && [ -z "$(find "$R" -xdev \( -newer "$OUT/system.sfs" -o -cnewer "$OUT/system.sfs" \) -print -quit)" ]; then
     echo "== system.sfs (unchanged, kept)"
