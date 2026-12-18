@@ -46,7 +46,7 @@ tools=$W/isotools; small=$W/small
 [ -e "$tools/.done" ] || { rm -rf "$tools"; python3 -I "$here/mkrootfs-mini.py" "$tools" squashfs-tools zstd bsdtar xorriso mtools grub grub-x86_64-efi; touch "$tools/.done"; }
 echo "== packages"
 rm -rf "$W/pkg"; mkdir -p "$W/pkg"
-if [ -f "$here/build-tool-packages.sh" ] && command -v tpm >/dev/null; then "$here/build-tool-packages.sh" "$W/pkg" >/dev/null     # the source tree
+if [ -f "$here/build-tool-packages.sh" ]; then "$here/build-tool-packages.sh" "$W/pkg" >/dev/null     # the source tree
 else python3 -I - "$W/pkg" <<'PY'                                                        # the installed builder
 import sys, urllib.request
 url = "https://pub-7dd6e3d0ac2d456ebe728136e10e2fe7.r2.dev/"

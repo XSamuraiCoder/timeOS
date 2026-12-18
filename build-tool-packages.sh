@@ -10,9 +10,9 @@ pkg() {   # name version description depends file...   (file = source:destinatio
   printf 'name=%s\nversion=%s\ndesc="%s"\ndepends="%s"\n' "$1" "$2" "$3" "$4" > "$d/PKGINFO"
   local n=$1 v=$2 f src rest; shift 4
   for f; do src=${f%%:*}; rest=${f#*:}; install -D -m "${rest##*:}" "$here/$src" "$d/files/${rest%:*}"; done
-  (cd "$work" && tpm build "$n" >/dev/null) && mv "$work/$n-$v.tpm" "$out/" && echo "$out/$n-$v.tpm"
+  tar -C "$d" --owner=0 --group=0 --numeric-owner -czf "$out/$n-$v.tpm" PKGINFO files && echo "$out/$n-$v.tpm"   # what tpm build makes
 }
-pkg timeos-install 1.2 "the timeOS installer (graphical and terminal)" \
+pkg timeos-install 1.3 "the timeOS installer (graphical and terminal)" \
   "bash tpm rsync util-linux e2fsprogs dosfstools grub grub-x86_64-efi efibootmgr python3 python3-gobject gtk+3" \
   overlay/usr/bin/timeos-install:usr/bin/timeos-install:755 \
   overlay/usr/bin/timeos-install-ui:usr/bin/timeos-install-ui:755 \
