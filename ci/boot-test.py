@@ -1,8 +1,8 @@
 """boot-test.py ISO - boot it in QEMU; every minute save a screen picture (boot-N.ppm) and stop with success
 as soon as the screen is bright (a desktop), or with failure after 20 minutes (black, or a panic)."""
 import os, socket, subprocess, sys, time
-kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
-q = subprocess.Popen(["qemu-system-x86_64", "-m", "4096", "-smp", "4", "-cdrom", sys.argv[1], "-boot", "d", "-vga", "std",
+kvm = False   # with KVM and -cpu host the CI runner showed a black screen for 20 minutes; plain emulation reaches the desktop (slower)
+q = subprocess.Popen(["qemu-system-x86_64", "-m", "4096", "-smp", "4", "-accel", "tcg,thread=multi", "-cdrom", sys.argv[1], "-boot", "d", "-vga", "std",
                       "-display", "none", "-nic", "none", "-monitor", "unix:mon.sock,server,nowait"]
                      + (["-enable-kvm", "-cpu", "host"] if kvm else []))
 def dump(name):
