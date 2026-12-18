@@ -31,6 +31,14 @@ jobs:
           ls -l; cat SHA256SUMS
           test "$(stat -c %s "$N")" -lt 2147483648 || { echo "over GitHub's 2 GiB limit for release files"; exit 1; }
           echo "ISO=$N" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iso-for-debugging
+          path: out/*.iso
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
       - name: Boot test
         run: |
           # first the same kernel and initrd with a serial console, to have a log to read
