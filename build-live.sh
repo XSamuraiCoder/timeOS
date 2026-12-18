@@ -9,13 +9,14 @@
 # Compression is zstd 3; --fast: level 1; --small: level 12, about 4% smaller and 8 times slower (for releases).
 # --update: first upgrade the root filesystem from the repository.  Everything the build needs comes from the
 # timeOS repository; a missing root filesystem is made from iso-packages.list.
+# --release: xz, much smaller and much slower; the ISO stays under GitHub's 2 GiB limit for release files.
 # It only writes to OUTDIR (default ~/timeos-live): no partition and no boot menu is touched.
 set -e
 [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
 [ -n "${SUDO_USER:-}" ] || [ -z "${PKEXEC_UID:-}" ] || SUDO_USER=$(id -nu "$PKEXEC_UID")    # started with pkexec
-only= portfiles= apps= level=3 update=
+only= portfiles= apps= level=3 update= release=
 while [ "${1#--}" != "$1" ]; do
-  case $1 in --recover) only=recover;; --port-files) portfiles=1;; --update) update=1;; --apps) apps=1;; --fast) level=1;; --small) level=12; force=1;; *) echo "unknown option $1"; exit 1;; esac; shift
+  case $1 in --recover) only=recover;; --port-files) portfiles=1;; --update) update=1;; --release) release=1; force=1;; --apps) apps=1;; --fast) level=1;; --small) level=12; force=1;; *) echo "unknown option $1"; exit 1;; esac; shift
 done
 here=$(dirname "$(realpath "$0")"); home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
 R=$home/timeos-mini; OUT=${1:-$home/timeos-live}; W=$home/.cache/timeos-build
@@ -39,7 +40,7 @@ tools=$W/isotools; small=$W/small
 [ -e "$tools/.done" ] || { rm -rf "$tools"; python3 -I "$here/mkrootfs-mini.py" "$tools" squashfs-tools zstd bsdtar xorriso mtools grub grub-x86_64-efi; touch "$tools/.done"; }
 echo "== packages"
 rm -rf "$W/pkg"; mkdir -p "$W/pkg"
-if [ -f "$here/build-tool-packages.sh" ]; then "$here/build-tool-packages.sh" "$W/pkg" >/dev/null     # the source tree
+if [ -f "$here/build-tool-packages.sh" ] && command -v tpm >/dev/null; then "$here/build-tool-packages.sh" "$W/pkg" >/dev/null     # the source tree
 else python3 -I - "$W/pkg" <<'PY'                                                        # the installed builder
 import sys, urllib.request
 url = "https://pub-7dd6e3d0ac2d456ebe728136e10e2fe7.r2.dev/"
@@ -51,7 +52,8 @@ PY
 fi
 # run a tool from the tools root with DIR as /in and OUTDIR as /out (private mounts, gone afterwards)
 tool() { unshare -m --propagation private /bin/sh -c 'mount --bind "$1" "$2/mnt" && mkdir -p "$2/out" && mount --bind "$3" "$2/out" && t=$2 && shift 3 && exec chroot "$t" /usr/bin/env PATH=/usr/bin /usr/bin/sh -c "$*"' tool "$1" "$tools" "$OUT" "${@:2}"; }
-pack() { tool "$1" "mksquashfs /mnt /out/$2 -noappend -comp zstd -Xcompression-level $level -quiet -no-progress -wildcards -e 'tmp/*' 'var/cache/tpm/*' 'var/cache/xbps/*' 'root/.bash_history'"; }
+comp="zstd -Xcompression-level $level"; [ -z "$release" ] || comp="xz -Xbcj x86 -b 1M"
+pack() { tool "$1" "mksquashfs /mnt /out/$2 -noappend -comp $comp -quiet -no-progress -wildcards -e 'tmp/*' 'var/cache/tpm/*' 'var/cache/xbps/*' 'root/.bash_history'"; }
 
 # the slow part, so it is only packed again when something in the root filesystem changed since the last time
 system_sfs() {
@@ -120,7 +122,9 @@ if [ -z "$only" ]; then start system_sfs; start initrd_img; fi
 for fl in ${only:-live recover}; do start layer_sfs $fl; done
 for j in $jobs; do wait $j || { echo "build failed"; exit 1; }; done
 [ -z "$only" ] || { chown -R "${SUDO_USER:-root}": "$OUT"; ls -l "$OUT"/recover*.sfs; exit 0; }
-kernel=${TIMEOS_KERNEL:-$(ls /boot/vmlinuz-*-timeos | sort -V | tail -n1)}
+# the kernel installed in the image (its modules are there), else this machine's
+kernel=${TIMEOS_KERNEL:-$(ls "$R"/boot/vmlinuz-*-timeos* 2>/dev/null | sort -V | tail -n1)}
+[ -n "$kernel" ] || kernel=$(ls /boot/vmlinuz-*-timeos | sort -V | tail -n1)
 cp "$kernel" "$OUT/boot/bzImage"
 
 V=$tools

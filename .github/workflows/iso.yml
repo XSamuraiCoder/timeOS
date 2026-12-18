@@ -1,0 +1,46 @@
+# Builds the ISO from the timeOS package repository and attaches it to a draft release.
+name: ISO
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  iso:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make room and install QEMU
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -qy qemu-system-x86 imagemagick
+          sudo chmod 666 /dev/kvm || true
+          df -h /
+      - name: Build
+        run: sudo ./build-live.sh --release "$PWD/out"
+      - name: Check the size
+        run: |
+          cd out
+          N="timeos-$(date -u +%Y.%m.%d).iso"
+          mv timeos-live.iso "$N"
+          sha256sum "$N" > SHA256SUMS
+          ls -l; cat SHA256SUMS
+          test "$(stat -c %s "$N")" -lt 2147483648 || { echo "over GitHub's 2 GiB limit for release files"; exit 1; }
+          echo "ISO=$N" >> "$GITHUB_ENV"
+      - name: Boot test
+        run: |
+          sudo python3 ci/boot-test.py "out/$ISO"
+          for f in boot-*.ppm; do sudo convert "$f" "${f%.ppm}.png"; done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: boot-screens
+          path: boot-*.png
+          if-no-files-found: ignore
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$(date -u +%Y.%m.%d)-${{ github.run_number }}" "out/$ISO" out/SHA256SUMS --draft \
+            --target "$GITHUB_SHA" --title "timeOS $(date -u +%Y.%m.%d)" \
+            --notes "x86_64, BIOS or UEFI, Secure Boot off. Early software: boot-tested in a virtual machine only."

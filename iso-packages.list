@@ -1,4 +1,4 @@
 # what the installed system image is made of, on top of mkrootfs-mini.py's base packages
-tosh timeos-services plymouth grub plasma bluez mesa-dri iptables linux timeos-chooser timeos-utils system-tools
+tosh timeos-services plymouth grub plasma bluez mesa-dri iptables kvm timeos-chooser timeos-utils system-tools
 firefox wireless-setup NetworkManager wpa_supplicant wireless-regdb linux-firmware-intel linux-firmware-network
 linux-firmware-amd linux-firmware-broadcom sof-firmware glibc-locales intel-ucode timeos-store sudo nano
