@@ -24,6 +24,9 @@ started=$SECONDS
 if [ ! -x "$R/usr/bin/bash" ]; then
   echo "== making the root filesystem from the repository (the first build only)"
   python3 -I "$here/mkrootfs-mini.py" "$R" $(grep -v '^#' "$here/iso-packages.list")
+  # the boot scripts, services and shell setup of timeOS (the installer goes in with its package, in the layers)
+  tar -C "$here/overlay" --owner=0 --group=0 --exclude=./init --exclude=./root --exclude=./etc/tpm/sources.list --exclude=./etc/sudoers.d \
+      --exclude='./usr/bin/timeos-install*' --exclude='*/timeos-install.desktop' -cf - . | tar -C "$R" --no-same-owner -xf -
   [ -e "$R/etc/resolv.conf" ] || [ -L "$R/etc/resolv.conf" ] || : > "$R/etc/resolv.conf"   # a place to mount the host's while installing
 elif [ -n "$update" ]; then
   echo "== upgrading the root filesystem from the repository"

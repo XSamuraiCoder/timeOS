@@ -31,6 +31,11 @@ jobs:
         run: |
           sudo python3 ci/boot-test.py "out/$ISO"
           for f in boot-*.ppm; do sudo convert "$f" "${f%.ppm}.png"; done
+          # a desktop is mostly light or colourful; a kernel panic or a black screen is almost all black
+          last=$(ls boot-*.png | sort -t- -k2 -n | tail -n1)
+          m=$(convert "$last" -colorspace Gray -format '%[fx:mean]' info:)
+          echo "$last brightness $m"
+          awk -v m="$m" 'BEGIN { exit !(m > 0.15) }' || { echo "the last screen is dark: the system did not reach a desktop"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
