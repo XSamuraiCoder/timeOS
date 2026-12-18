@@ -7,29 +7,43 @@
 <meta name="description" content="A Linux system with a file system time machine in the kernel.">
 <link rel="icon" href="logo.svg">
 <style>
-body{margin:0 auto;padding:28px 18px 60px;max-width:46em;background:#fff;color:#1c1c1c;font:16px/1.55 "DejaVu Serif",Georgia,serif}
-h1{font-size:28px;margin:0}
-h2{font-size:19px;margin:2.2em 0 .6em;border-bottom:1px solid #ccc;padding-bottom:3px}
-a{color:#0645ad}
-a:visited{color:#5a3696}
-nav{margin:6px 0 24px;font-size:15px}
-pre,code{font:14px/1.5 "DejaVu Sans Mono",Menlo,Consolas,monospace}
-pre{background:#f4f4f2;border:1px solid #ddd;padding:10px 12px;overflow-x:auto}
-img.shot{width:100%;height:auto;border:1px solid #999}
-figure{margin:1.4em 0}
-figcaption{font-size:14px;color:#555}
-table{border-collapse:collapse}
-td{padding:2px 16px 2px 0;vertical-align:top}
-footer{margin-top:3em;font-size:14px;color:#555;border-top:1px solid #ccc;padding-top:8px}
-@media (prefers-color-scheme:dark){body{background:#161616;color:#ddd}a{color:#8ab4f8}a:visited{color:#c3a6ff}pre{background:#202020;border-color:#333}h2,footer{border-color:#3a3a3a}figcaption,footer{color:#999}}
+:root{--bg:#0f1420;--panel:#151c2b;--line:#273149;--text:#dfe5f0;--dim:#93a0ba;--blue:#4cc3e6;--green:#3ed6a0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 "Inter","Noto Sans",system-ui,sans-serif}
+.wrap{max-width:54em;margin:0 auto;padding:0 20px 56px}
+.top{display:flex;align-items:center;gap:12px;padding:18px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.top img{width:36px;height:36px}
+.top h1{font-size:21px;margin:0 auto 0 0}
+.top a{text-decoration:none;font-size:15px;margin-left:8px}
+a{color:var(--blue)}
+.intro{margin:30px 0 8px;font-size:18px;max-width:40em}
+.get{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:20px 0 6px}
+.btn{background:var(--green);color:#08130f;text-decoration:none;font-weight:600;padding:9px 18px;border-radius:4px}
+.meta{color:var(--dim);font-size:14px}
+h2{font-size:20px;margin:2.4em 0 .7em;color:var(--green);font-weight:600}
+pre,code{font:14px/1.55 "DejaVu Sans Mono",Menlo,Consolas,monospace}
+code{color:var(--blue)}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:11px 14px;overflow-x:auto}
+img.shot{width:100%;height:auto;border:1px solid var(--line);display:block}
+figure{margin:26px 0}
+figcaption,footer{color:var(--dim);font-size:14px}
+figcaption{margin-top:6px}
+table{border-collapse:collapse;width:100%}
+td{padding:7px 18px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}
+ul{padding-left:1.2em}
+li{margin:.3em 0}
+li::marker{color:var(--green)}
+.note{border-left:3px solid var(--blue);padding-left:14px}
+footer{margin-top:3em;border-top:1px solid var(--line);padding-top:12px}
 </style>
 </head>
 <body>
-<h1>timeOS</h1>
-<nav><a href="#download">Download</a> · <a href="#commands">Commands</a> · <a href="https://github.com/XSamuraiCoder/timeOS">Source</a> · <a href="https://github.com/XSamuraiCoder/timeos-kernel">Kernel</a></nav>
+<div class="wrap">
+<div class="top"><img src="logo.svg" alt=""><h1>timeOS</h1><a href="#download">Download</a><a href="#commands">Commands</a><a href="https://github.com/XSamuraiCoder/timeOS">Source</a><a href="https://github.com/XSamuraiCoder/timeos-kernel">Kernel</a></div>
 
-<p>timeOS is a Linux system that keeps the history of your files. The kernel records changes, so if you delete or overwrite something you can get it back with <code>undo</code>.</p>
+<p class="intro">timeOS is a Linux system that keeps the history of your files. The kernel records changes, so if you delete or overwrite something you can get it back with <code>undo</code>.</p>
 <p>It is a personal project. It uses Linux 7.3 with a time machine patch, KDE Plasma, packages built from Void Linux, and its own package manager, <code>tpm</code>.</p>
+<div class="get"><a class="btn" href="#download">Download the ISO</a><span class="meta">2.4 GB · x86_64 · early release</span></div>
 
 <figure>
 <img class="shot" src="desktop.png" width="1024" height="768" alt="KDE Plasma desktop with the timeOS installer open">
@@ -43,7 +57,7 @@ baa19b19f1b04f1f6842ca83a4a3679cd3e169f0b5b33703d2e5eb96b08ba789</pre>
 <p>Write it to a USB stick. This erases the stick, so check that <code>/dev/sdX</code> is the right device.</p>
 <pre>sudo dd if=timeos-2026.12.17.iso of=/dev/sdX bs=4M status=progress conv=fsync</pre>
 <p>Turn Secure Boot off; nothing is signed.</p>
-<p><b>This release is early.</b> I have only booted it in a virtual machine, as far as the desktop and installer. Installing from it and running it on real hardware have not been tested. Back up anything you care about.</p>
+<p class="note"><b>This release is early.</b> I have only booted it in a virtual machine, as far as the desktop and installer. Installing from it and running it on real hardware have not been tested. Back up anything you care about.</p>
 
 <h2 id="commands">Commands</h2>
 <table>
@@ -65,5 +79,6 @@ baa19b19f1b04f1f6842ca83a4a3679cd3e169f0b5b33703d2e5eb96b08ba789</pre>
 </ul>
 
 <footer>The kernel is GPL-2.0. Packages keep their own licences; most come from <a href="https://github.com/void-linux/void-packages">void-packages</a>.</footer>
+</div>
 </body>
 </html>
