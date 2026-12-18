@@ -5,9 +5,9 @@ its own package manager (`tpm`), and the KDE Plasma desktop. Built from Void Lin
 
 ## Download
 
-**[timeos-2026.12.18.iso](https://github.com/XSamuraiCoder/timeOS/releases/download/v2026.12.18-9/timeos-2026.12.18.iso)** (1.9 GB, x86_64, BIOS or UEFI)
+**[timeos-2026.12.18.iso](https://github.com/XSamuraiCoder/timeOS/releases/download/v2026.12.18-11/timeos-2026.12.18.iso)** (1.9 GB, x86_64, BIOS or UEFI)
 
-    SHA-256  dddcfbfe4bd8ef9772819b6c0cd223bcbfc97ec2a92dcaabb22505827d6a5dfb
+    SHA-256  7656cd8057c381da49af26278dffc3619e5873853d2e697a90a417fec364a703
 
 Write it to a USB stick (this erases the stick; replace `/dev/sdX`):
 
