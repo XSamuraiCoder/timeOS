@@ -1,0 +1,4 @@
+# timeOS: its own password prompt, and a * for each character typed
+Defaults pwfeedback
+Defaults passprompt="[timeOS] password for %p: ", passprompt_override
+Defaults badpass_message="That password is not right - try again."

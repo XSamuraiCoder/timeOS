@@ -1,0 +1,186 @@
+#!/bin/bash
+# timeos-recover - what the "timeRecover" boot entry runs, from RAM, before the live system starts.
+# It does two things to the installed system (the partition labelled TIMEOS-ROOT) and nothing else:
+#   1. fixes packages:  files that are missing, libraries that are missing, the package database, caches
+#   2. fixes the OS:    the disk's file system, the boot menu (grub.cfg), the kernel files, the account files
+# --check  only looks at the system it runs on (/) and changes nothing - for testing.
+CHECK=; [ "$1" = --check ] && CHECK=1
+# answers come from the terminal it was started in (a Plasma window), else from the boot console
+TTY=/dev/console; { : < /dev/tty; } 2>/dev/null && TTY=/dev/tty
+REPO=https://pub-7dd6e3d0ac2d456ebe728136e10e2fe7.r2.dev
+R=/mnt/system; ROOTDEV=
+B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; RD=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+# under timeos-recover-gui: no colours; questions go out as "@@ASK ..." lines and the answers come back on stdin
+GUI=${TIMEOS_RECOVER_GUI:-}
+[ -n "$GUI" ] && { B=; G=; Y=; RD=; C=; N=; exec 7<&0; }
+reply() {   # reply VARIABLE PROMPT
+  if [ -n "$GUI" ]; then printf '@@%s %s\n' "$([ "$1" = a ] && echo ASK || echo TEXT)" "$2"; IFS= read -r -u 7 "$1"
+  else read -r -p "$2" "$1" < "$TTY"; fi
+}
+say() { printf '%s\n' "$*"; }
+ok()   { say "  ${G}ok${N}    $*"; }
+warn() { say "  ${Y}found${N} $*"; PROBLEMS=$((PROBLEMS + 1)); }
+bad()  { say "  ${RD}fail${N}  $*"; }
+step() { say; say "${B}$*${N}"; }
+ask()  { local a=n; [ -n "$CHECK" ] && return 1; reply a "$1 [Y/n] " || a=n; case "$a" in n|N|no) return 1;; *) return 0;; esac; }
+PROBLEMS=0; FIXED=0
+
+[ -n "$GUI" ] || clear 2>/dev/null; say "${B}timeRecover${N} - fixes packages and the OS on your timeOS disk"; say "Nothing else is touched; the system on the disk is not started."
+
+# ---- find and open the system ----
+if [ -n "$CHECK" ]; then R=/; say "(check only: looking at the running system, changing nothing)"
+else
+  step "Drivers"
+  find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs -r modprobe -abq 2>/dev/null
+  udevadm settle 2>/dev/null; sleep 1
+  ROOTDEV=$(blkid -L TIMEOS-ROOT 2>/dev/null | head -n1)
+  if [ -z "$ROOTDEV" ]; then
+    say "No partition labelled TIMEOS-ROOT. Disks found:"; lsblk -o NAME,SIZE,FSTYPE,LABEL 2>/dev/null
+    reply ROOTDEV "Type the partition to repair (like /dev/nvme0n1p7), or leave empty to give up: "
+    [ -b "$ROOTDEV" ] || { bad "no system to repair"; exit 1; }
+  fi
+  ok "the system is $ROOTDEV"
+  step "File system"
+  # it is checked and mounted once: every other place it is mounted (the file manager ...) is let go first
+  umount --all-targets "$ROOTDEV" 2>/dev/null; umount "$ROOTDEV" 2>/dev/null
+  findmnt -rn -S "$ROOTDEV" >/dev/null 2>&1 && { bad "$ROOTDEV is in use - close the programs using it and try again"; exit 1; }
+  e2fsck -fp "$ROOTDEV"; rc=$?
+  case $rc in
+    0) ok "file system is clean";;
+    1|2|3) FIXED=$((FIXED + 1)); ok "file system errors were repaired (code $rc)";;
+    *) bad "e2fsck could not repair it by itself (code $rc)"
+       if ask "  Try the forceful repair (e2fsck -fy)? It can lose damaged files."; then e2fsck -fy "$ROOTDEV"; rc=$?; [ $rc -lt 4 ] && ok "repaired" || bad "still damaged (code $rc)"; fi;;
+  esac
+  mkdir -p $R; mount -t ext4 -o rw "$ROOTDEV" $R || { bad "cannot mount $ROOTDEV"; exit 1; }
+  for m in proc sys dev run; do mkdir -p $R/$m; mount --rbind /$m $R/$m 2>/dev/null; done
+  cp -L /etc/resolv.conf $R/etc/resolv.conf.recover 2>/dev/null
+fi
+INST=$R/var/lib/tpm/installed
+
+# ---- network (only for downloading packages) ----
+ONLINE=
+if [ -z "$CHECK" ]; then
+  step "Network"
+  for i in /sys/class/net/*; do n=${i##*/}; [ "$n" = lo ] && continue; ip link set "$n" up 2>/dev/null; done
+  sleep 2
+  for i in /sys/class/net/*; do n=${i##*/}; [ "$n" = lo ] && continue
+    [ "$(cat $i/carrier 2>/dev/null)" = 1 ] && { say "  getting an address on $n ..."; dhcpcd -w -t 20 "$n" >/dev/null 2>&1; }
+  done
+  [ -s /etc/resolv.conf ] || echo "nameserver 1.1.1.1" > /etc/resolv.conf
+  if wget -q -T 10 -O /dev/null --spider $REPO/INDEX 2>/dev/null; then ONLINE=1; ok "online - missing packages can be downloaded"
+  else warn "no network (plug in a cable): damaged packages are listed, but cannot be reinstalled now"; fi
+else ONLINE=1; fi
+
+# ---- 1. packages ----
+step "Packages: the programs and libraries of every installed package"
+tpmcmd() { if [ -n "$CHECK" ]; then tpm "$@"; else chroot $R /usr/bin/tpm-recover "$@"; fi; }
+[ -z "$CHECK" ] && install -m755 /usr/bin/tpm $R/usr/bin/tpm-recover 2>/dev/null     # the recovery image's own tpm: works even when the disk's is broken
+[ -d "$INST" ] || { bad "no package database ($INST)"; }
+DAMAGED=(); MISSING=0
+for lst in "$INST"/*.files; do
+  [ -f "$lst" ] || continue
+  p=$(basename "$lst" .files)
+  m=$(grep -E '^/?(usr/(bin|sbin|lib|lib32|lib64|libexec)|bin|sbin|lib|lib32|lib64)/' "$lst" | sed 's#^/*#/#' |
+      while IFS= read -r f; do [ -e "$R$f" ] || [ -L "$R$f" ] || echo "$f"; done | head -n 3)
+  [ -n "$m" ] && { DAMAGED+=("$p"); MISSING=$((MISSING + 1)); say "  ${Y}$p${N}: missing $(echo "$m" | head -n1)"; }
+done
+if [ ${#DAMAGED[@]} -eq 0 ]; then ok "every package has all its files"
+else
+  PROBLEMS=$((PROBLEMS + ${#DAMAGED[@]}))
+  if [ -n "$ONLINE" ] && [ -z "$CHECK" ] && ask "  Reinstall these ${#DAMAGED[@]} packages?"; then
+    tpmcmd update >/dev/null 2>&1
+    tpmcmd -y reinstall "${DAMAGED[@]}" && { FIXED=$((FIXED + ${#DAMAGED[@]})); ok "reinstalled"; } || bad "reinstall failed - see above"
+  fi
+fi
+
+step "Packages: libraries the programs need"
+MISSLIB=$(for f in $R/usr/bin/* $R/usr/sbin/*; do [ -f "$f" ] && [ -x "$f" ] || continue; case "$(head -c4 "$f" 2>/dev/null | od -An -c | tr -d ' ')" in *E*L*F*) ;; *) continue;; esac
+  if [ -n "$CHECK" ]; then ldd "$f" 2>/dev/null | grep "not found" | sed "s#^#${f##*/}: #"; else chroot $R ldd "/${f#$R/}" 2>/dev/null | grep "not found" | sed "s#^#${f##*/}: #"; fi; done | sort -u | head -n 20)
+if [ -z "$MISSLIB" ]; then ok "no program is missing a library"
+else warn "programs missing libraries:"; say "$MISSLIB" | sed 's/^/        /'
+  if [ -n "$ONLINE" ] && [ -z "$CHECK" ] && ask "  Run 'tpm fix' and 'tpm upgrade' to bring matching versions?"; then tpmcmd update >/dev/null 2>&1; tpmcmd -y fix; tpmcmd -y upgrade && FIXED=$((FIXED + 1)); fi
+fi
+
+step "Packages: database and caches"
+if [ -z "$CHECK" ]; then
+  chroot $R /usr/bin/tpm-recover triggers >/dev/null 2>&1 && ok "caches rebuilt (icons, fonts, mime, libraries)"
+  chroot $R ldconfig 2>/dev/null
+  [ -x $R/usr/bin/tpm ] || { install -m755 /usr/bin/tpm $R/usr/bin/tpm && warn "the disk had no /usr/bin/tpm: put the recovery one there" && FIXED=$((FIXED + 1)); }
+else ok "(not run in check mode)"; fi
+
+# ---- 2. the OS ----
+step "OS: kernel and boot files"
+K=$(ls $R/boot/vmlinuz-*-timeos 2>/dev/null | tail -n1)
+if [ -n "$K" ] && [ -s "$K" ]; then ok "kernel ${K##*/}"; else warn "no timeOS kernel in /boot"; fi
+[ -s $R/boot/initrd.img ] && ok "initrd.img" || warn "/boot/initrd.img is missing"
+KV=${K##*/vmlinuz-}; [ -n "$KV" ] && { [ -d $R/usr/lib/modules/$KV ] && ok "kernel modules for $KV" || warn "no modules folder for $KV"; }
+if [ ! -s "$K" ] || [ ! -s $R/boot/initrd.img ]; then
+  if [ -n "$ONLINE" ] && [ -z "$CHECK" ] && ask "  Reinstall the kernel package from the repository?"; then
+    kp=$(ls $INST | sed -n 's/\.info$//p' | grep -E '^(linux|kernel)' | head -n 3 | tr '\n' ' ')
+    [ -n "$kp" ] && tpmcmd -y reinstall $kp && FIXED=$((FIXED + 1))
+  fi
+fi
+
+step "OS: boot menu"
+GC=$R/boot/grub/grub.cfg
+if [ -s "$GC" ] && grep -q 'menuentry "timeOS"' "$GC" && grep -q "vmlinuz" "$GC"; then ok "grub.cfg has the timeOS entry"
+else
+  warn "grub.cfg is missing or has no timeOS entry"
+  if [ -z "$CHECK" ]; then
+    best=$(ls -t $R/boot/grub/grub.cfg.before-* $R/boot/grub/grub.cfg.bak* 2>/dev/null | while read -r f; do grep -q 'menuentry "timeOS"' "$f" && echo "$f" && break; done)
+    if [ -n "$best" ] && ask "  Restore the boot menu from ${best##*/}?"; then cp -a "$best" "$GC" && FIXED=$((FIXED + 1)) && ok "restored from ${best##*/}"
+    elif ask "  Write a fresh boot menu (timeOS, and timeRecover when this system has it)?"; then
+      mkdir -p $R/boot/grub; cat > "$GC" <<EOF
+insmod all_video
+set gfxpayload=keep
+set timeout=3
+set default="timeOS"
+
+menuentry "timeOS" {
+    linux /boot/${K##*/} console=tty0 loglevel=4 rdinit=/init timeos.nokexec quiet splash
+    initrd /boot/initrd.img
+}
+EOF
+      [ -f $R/timerecover/system.sfs ] && cat >> "$GC" <<EOF
+menuentry "timeRecover" {
+    linux /timerecover/bzImage console=tty0 loglevel=4 rdinit=/init timeos.live timeos.flavor=recover timeos.dir=timerecover quiet splash
+    initrd /timerecover/initrd.img
+}
+EOF
+      FIXED=$((FIXED + 1)); ok "wrote a new grub.cfg"; fi
+  fi
+fi
+
+step "OS: accounts and mounts"
+for f in etc/passwd etc/group etc/shadow etc/fstab; do
+  if [ -s "$R/$f" ]; then ok "/$f"
+  else warn "/$f is missing or empty"
+    if [ -z "$CHECK" ] && [ -s "$R/$f-" ] && ask "  Restore it from /$f- (the last copy the system kept)?"; then cp -a "$R/$f-" "$R/$f" && FIXED=$((FIXED + 1)) && ok "restored /$f"; fi
+  fi
+done
+if [ -s $R/etc/fstab ]; then
+  grep -v '^#' $R/etc/fstab | awk '$1 ~ /^UUID=/ {sub("UUID=","",$1); print $1}' | while read -r u; do
+    blkid -U "$u" >/dev/null 2>&1 || { [ -n "$CHECK" ] && [ -e /dev/disk/by-uuid/$u ] || say "  ${Y}found${N} fstab names UUID $u, which is not on any disk"; }
+  done
+fi
+# the lockout: / or a system folder that others may no longer enter (no user can run anything, sudo included)
+locked=()
+for d in "" /etc /usr /usr/bin /usr/lib /var /home; do
+  [ -d "$R$d" ] && [ ! -L "$R$d" ] && { read -r mode uid <<<"$(stat -c '%a %u' "$R$d")"; [ $(( 8#$mode & 5 )) != 5 ] || [ "$uid" != 0 ]; } && locked+=("${d:-/}")
+done
+if [ ${#locked[@]} = 0 ]; then ok "system folders can be entered"
+else warn "wrong owner or permissions on: ${locked[*]}"
+  if [ -z "$CHECK" ] && ask "  Set them back to root, mode 755?"; then
+    for d in "${locked[@]}"; do chown root:root "$R$d" && chmod u=rwx,go+rx,o-w "$R$d"; done; FIXED=$((FIXED + 1)); ok "fixed"
+  fi
+fi
+[ -x $R/usr/bin/sudo ] && { [ "$(stat -c %u $R/usr/bin/sudo)" = 0 ] && [ -u $R/usr/bin/sudo ] && ok "sudo is root's and setuid" || { warn "sudo lost its setuid bit"; [ -z "$CHECK" ] && chown root:root $R/usr/bin/sudo && chmod 4755 $R/usr/bin/sudo && FIXED=$((FIXED + 1)) && ok "fixed"; }; }
+
+# ---- done ----
+if [ -z "$CHECK" ]; then
+  umount -R $R 2>/dev/null; sync
+fi
+step "Summary"
+say "  problems found: $PROBLEMS    repairs made: $FIXED"
+[ "$PROBLEMS" -eq 0 ] && say "  ${G}the system looks healthy${N}" || { [ "$FIXED" -ge "$PROBLEMS" ] && say "  ${G}everything found was repaired${N}" || say "  ${Y}some things need attention - see the lines marked found/fail${N}"; }
+[ -n "$CHECK$GUI" ] || { say; reply _ "Finished. Press Enter..."; }

@@ -1,0 +1,337 @@
+#!/bin/bash
+# timeOS stage 1 (runs from RAM): find the system disk, format and install onto it the first time, keep its
+# system files up to date with this image, then switch to it.  No disk: run straight from RAM.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+log() { echo "<5>init: $*" > /dev/kmsg 2>/dev/null || echo "init: $*"; }
+
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mountpoint -q /dev || mount -t devtmpfs dev /dev
+mkdir -p /run /mnt/disk
+mount -t tmpfs tmpfs /run
+log "stage 1"
+# Inside a virtual machine nothing is kept and no disk is touched by itself: the VM's disks are for testing
+# timeos-install.  (An installed timeOS, TIMEOS-ROOT, still starts in a VM.)
+INVM=; grep -qw hypervisor /proc/cpuinfo && INVM=1
+LIBC=$(cat /etc/timeos-libc 2>/dev/null)   # the C library this image is built on (glibc)
+
+# Check an ext4 file system before it is mounted read-write (after a power cut or a crash).  e2fsck -p only does a
+# full check when the file system needs one, and fixes what is safe to fix on its own; what it can't is repaired
+# with -y (answer yes to everything) - mounting a damaged file system read-write only makes the damage worse.
+fsck_ext4() {   # $1 = device
+  command -v e2fsck >/dev/null || return 0
+  e2fsck -p "$1" > /run/fsck.log 2>&1; local rc=$?
+  [ "$rc" -le 1 ] || log "file system check of $1: exit code $rc"
+  if [ $((rc & 4)) -ne 0 ]; then
+    echo "timeOS: the file system on $1 has errors - repairing it (this can take a while) ..." > /dev/console
+    e2fsck -y "$1" >> /run/fsck.log 2>&1; rc=$?
+    log "file system repair of $1: exit code $rc (log: /run/fsck.log)"
+  fi
+  if [ $((rc & 2)) -ne 0 ]; then              # e2fsck asks for a reboot (it fixed the mounted root - can't be here)
+    log "file system check of $1 asks for a reboot"; sync; reboot -f
+  fi
+  return 0
+}
+
+# ---- handing over to stage 2 ----
+# Always switch into a real root file system: the initramfs itself can't be pivot_root'ed away from, and sandboxes
+# that do that (bubblewrap - GTK's image loaders run in it) fail there.  /dev /proc /sys /run move along explicitly,
+# so whatever is mounted under /run (the boot media, a persistence partition) stays.
+switch_to() {   # $1 = the new root
+  for m in /dev /proc /sys /run; do mkdir -p "$1$m"; mount --move "$m" "$1$m"; done
+  exec switch_root "$1" /sbin/myos-init
+}
+# The system image of the boot media (system.sfs: the full system, compressed) is used where it is - it is not
+# loaded into RAM.  What you change goes into a layer on top (RAM, or a persistence partition).
+find_sfs() {
+  mountpoint -q /run/lower && return 0
+  local f=
+  if [ -n "$MEDIADIR" ] && [ -f "$MEDIADIR/system.sfs" ]; then f=$MEDIADIR/system.sfs
+  elif [ -n "$MEDIA" ]; then
+    mkdir -p /run/media; mount -t iso9660 -o ro "$MEDIA" /run/media 2>/dev/null
+    [ -f /run/media/system.sfs ] && f=/run/media/system.sfs
+  fi
+  [ -n "$f" ] || return 1
+  mkdir -p /run/lower
+  if mount -t squashfs -o loop,ro "$f" /run/lower; then
+    log "system image: $f"
+    # timeos.flavor=NAME: NAME.sfs next to it is a small layer on top (install: the installer; recover: repair tool)
+    local fl= x=
+    for x in $(cat /proc/cmdline); do case "$x" in timeos.flavor=*) fl=${x#*=};; esac; done
+    if [ -n "$fl" ]; then
+      mkdir -p /run/flavor /run/base
+      if [ -f "${f%/*}/$fl.sfs" ] && mount -t squashfs -o loop,ro "${f%/*}/$fl.sfs" /run/flavor; then
+        mount --move /run/lower /run/base
+        mount -t overlay overlay -o lowerdir=/run/flavor:/run/base /run/lower && log "flavor: $fl" && return 0
+        mount --move /run/base /run/lower; log "could not add the $fl layer"
+      else log "no $fl.sfs next to the system image"; fi
+    fi
+    return 0
+  fi
+  log "cannot mount the system image $f"; return 1
+}
+ram_root() {    # no disk: the system image with a layer in RAM on top - or, without an image, this small system copied to RAM
+  if find_sfs; then
+    mkdir -p /run/rw /mnt/root
+    mount -t tmpfs -o mode=755 tmpfs /run/rw && mkdir -p /run/rw/upper /run/rw/work &&
+      mount -t overlay overlay -o lowerdir=/run/lower,upperdir=/run/rw/upper,workdir=/run/rw/work /mnt/root && switch_to /mnt/root
+    log "could not put a RAM layer on the system image - running the small system"
+  fi
+  mkdir -p /mnt/root
+  mount -t tmpfs -o mode=755 tmpfs /mnt/root || exec /sbin/myos-init
+  for x in /*; do case "$x" in /proc|/sys|/dev|/run|/mnt) continue;; esac; cp -a "$x" /mnt/root/; done
+  mkdir -p /mnt/root/mnt /mnt/root/media /mnt/root/tmp
+  switch_to /mnt/root
+}
+
+# ---- the boot media: the CD, or a USB stick the ISO was written to.  Found by its ISO volume name (TIMEOS,
+# 32 bytes at byte 32808), read-only - nothing is written to any disk here.
+isovol() { dd if="$1" bs=1 skip=32808 count=32 2>/dev/null | tr -d '\0' | sed 's/ *$//'; }
+blockdevs() { for b in /sys/block/*; do n=${b##*/}; case "$n" in loop*|ram*|zram*|dm-*|md*) continue;; esac; echo "/dev/$n"; done; }
+MEDIA=
+# timeos.dir=NAME (the installed system's timeRecover): the images are in /NAME on a partition.  They are copied
+# into RAM and the partition is released again, so the disk they came from can be checked and repaired.
+DIR= FL=
+for x in $(cat /proc/cmdline); do case "$x" in timeos.dir=*) DIR=${x#*=};; timeos.flavor=*) FL=${x#*=};; esac; done
+if [ -n "$DIR" ]; then
+  mkdir -p /run/isohost /run/toram
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    for b in /sys/class/block/*; do
+      n=${b##*/}; [ -f "$b/partition" ] || continue
+      mount -t ext4 -o ro,noload "/dev/$n" /run/isohost 2>/dev/null || continue
+      [ -f "/run/isohost/$DIR/system.sfs" ] || { umount /run/isohost; continue; }
+      umount /run/isohost; fsck_ext4 "/dev/$n"                  # (a damaged file system is repaired first)
+      mount -t ext4 -o ro "/dev/$n" /run/isohost || continue
+      echo "loading timeRecover into memory ..." > /dev/console
+      mount -t tmpfs -o size=90%,mode=755 tmpfs /run/toram &&
+        cp "/run/isohost/$DIR/system.sfs" /run/toram/ &&
+        { [ ! -f "/run/isohost/$DIR/$FL.sfs" ] || cp "/run/isohost/$DIR/$FL.sfs" /run/toram/; } &&
+        MEDIADIR=/run/toram ISOHOST=/dev/$n
+      umount /run/isohost
+      [ -n "$MEDIADIR" ] && break 2
+      log "could not load /$DIR from /dev/$n into memory"; umount /run/toram 2>/dev/null
+    done
+    sleep 1
+  done
+  [ -n "$MEDIADIR" ] && log "boot media: /$DIR of $ISOHOST, in memory"
+fi
+[ -n "$MEDIADIR" ] || for i in 1 2 3 4 5 6 7 8 9 10; do        # USB sticks can take a few seconds to show up
+  for d in $(blockdevs); do [ "$(isovol "$d")" = TIMEOS ] && { MEDIA=$d; break 2; }; done
+  sleep 1
+done
+[ -z "$MEDIA" ] && [ -b /dev/sr0 ] && [ "$(isovol /dev/sr0)" != "" ] && MEDIA=/dev/sr0   # images built before the volume name existed
+
+# No CD/USB: booted from a partition that holds the ISO as a file (e.g. Windows' D:).  Look for /myos-linux.iso or
+# /timeos/myos-linux.iso on each partition (mounted READ-ONLY, then released again) and use that file as the media.
+if [ -z "$MEDIA$MEDIADIR" ]; then
+  mkdir -p /run/isohost
+  for b in /sys/class/block/*; do
+    n=${b##*/}; [ -f "$b/partition" ] || continue          # partitions only
+    for fs in vfat exfat ntfs3 ext4; do
+      mount -t "$fs" -o ro "/dev/$n" /run/isohost 2>/dev/null || continue
+      for f in /run/isohost/myos-linux.iso /run/isohost/timeos/myos-linux.iso; do
+        [ -f "$f" ] || continue
+        loop=$(losetup -r -f --show "$f" 2>/dev/null) || continue
+        if [ "$(isovol "$loop")" = TIMEOS ]; then MEDIA=$loop; ISOHOST=/dev/$n; break 3; fi
+        losetup -d "$loop"
+      done
+      # ... or the ISO's contents copied onto the partition: the package repository (repo/),
+      # kernel modules (modules/).  The partition stays mounted read-only and is used as it is.
+      if [ -f /run/isohost/system.sfs ] || [ -f /run/isohost/repo/INDEX ]; then
+        MEDIADIR=/run/isohost; ISOHOST=/dev/$n; break 2
+      fi
+      umount /run/isohost; break
+    done
+  done
+  [ -n "$MEDIA" ] && log "boot media: ${f#/run/isohost} on $ISOHOST (read-only)"
+  [ -n "$MEDIADIR" ] && log "boot media: the files on $ISOHOST (read-only)"
+fi
+if [ -n "$MEDIA$MEDIADIR" ]; then log "boot media: ${MEDIA:-$ISOHOST}"; else log "boot media not found - no packages, no kernel switching"; fi
+echo "$MEDIA" > /run/timeos-media
+echo "$MEDIADIR" > /run/timeos-media-dir
+
+# ---- live mode (the default boot entries) ----
+# The system always comes fresh from the boot media, and nothing is kept: what you change lives in RAM.
+# Only a boot entry with "timeos.save" on its command line (timeRecover) keeps changes: in the file
+# timeos-save.img (ext4) next to system.sfs on the boot partition, or else on a disk labelled TIMEOS.
+# Live mode never formats anything.
+if grep -qw timeos.live /proc/cmdline; then
+  PDISK= SAVE=
+  grep -qw timeos.save /proc/cmdline && SAVE=1
+  [ -n "$SAVE" ] && [ -n "$MEDIADIR" ] && [ -f "$MEDIADIR/timeos-save.img" ] &&
+    mount -o remount,rw,flush "$MEDIADIR" && PDISK=$MEDIADIR/timeos-save.img
+  [ -n "$SAVE" ] && [ -z "$PDISK" ] && [ -n "$INVM" ] && log "live mode in a virtual machine: disks are not used"
+  for b in /sys/class/block/*; do                       # whole disks and partitions
+    [ -n "$SAVE" ] && [ -z "$PDISK" ] && [ -z "$INVM" ] || break
+    d=/dev/${b##*/}
+    case "${b##*/}" in loop*|ram*|zram*|sr*|dm-*|md*) continue;; esac
+    case "$d" in "$MEDIA"|"$MEDIA"[0-9]*|"$MEDIA"p[0-9]*) continue;; esac   # not the boot stick
+    l=$(dd if="$d" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0')
+    if [ "$l" = TIMEOS ] || [ "$l" = MYOS ]; then PDISK=$d; break; fi
+  done
+  [ -n "$SAVE" ] && [ -z "$PDISK" ] && log "nowhere to save: no timeos-save.img on the boot partition and no TIMEOS disk"
+  mkdir -p /run/persist
+  [ -n "$PDISK" ] && fsck_ext4 "$PDISK"
+  if [ -n "$PDISK" ] && mount -t ext4 -o "noatime$([ -f "$PDISK" ] && echo ,loop)" "$PDISK" /run/persist; then
+    log "live mode, keeping your changes on $PDISK"
+    # changes kept by an image built on another C library (musl, before the move to glibc) hold programs that
+    # can't run on this one: set them aside (nothing is deleted) and start a fresh layer
+    if [ -d /run/persist/timeos-live/upper ] && [ "$(cat /run/persist/timeos-live/libc 2>/dev/null)" != "$LIBC" ]; then
+      k=0; while [ -e "/run/persist/timeos-live/upper-old$k" ]; do k=$((k + 1)); done
+      mv /run/persist/timeos-live/upper "/run/persist/timeos-live/upper-old$k"; rm -rf /run/persist/timeos-live/work
+      log "kept changes are from the musl-based timeOS: moved to timeos-live/upper-old$k on $PDISK, starting fresh"
+    fi
+    mkdir -p /run/persist/timeos-live/upper /run/persist/timeos-live/work /run/lower /mnt/root
+    echo "$LIBC" > /run/persist/timeos-live/libc
+    # kernel modules belong to the image: a kept copy or link (older builds linked them to the CD) would hide this
+    # kernel's modules - drop it, so the image's own /lib/modules shows through.  Your other changes stay.
+    U=/run/persist/timeos-live/upper
+    for m in "$U/lib/modules" "$U/usr/lib/modules"; do
+      if [ -L "$m" ] || [ -e "$m" ]; then rm -rf "$m" && log "kept changes: dropped old $(echo "$m" | sed "s#^$U##") (comes from the image)"; fi
+    done
+    # caches built from installed files (icons, image loaders, file types, settings schemas) come with the image; a
+    # kept older copy hides what the image added since - e.g. the dock's icons.  (Folders newer than their cache get
+    # rescanned, so icons of packages you installed yourself still show.)
+    find "$U/usr/share/icons" -maxdepth 2 -name icon-theme.cache -delete 2>/dev/null
+    rm -f "$U/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" "$U/usr/share/mime/mime.cache" \
+          "$U/usr/share/glib-2.0/schemas/gschemas.compiled" 2>/dev/null
+    # timeOS's own tools used to come in packages under /usr/local/bin; a kept old copy there would run instead of
+    # the system's current one (it comes first in PATH)
+    for t in timeos-services timeos-install timeos-persist tpm tpm-kernel; do
+      [ -e "$U/usr/local/bin/$t" ] && rm -f "$U/usr/local/bin/$t" && log "kept changes: dropped old /usr/local/bin/$t"
+    done
+    # the overlay's read-only bottom layer: this image's system (a RAM copy - switch_root empties the initramfs)
+    if ! find_sfs; then      # an image without system.sfs: a RAM copy of this small system is the bottom layer
+      for x in /*; do case "$x" in /proc|/sys|/dev|/run|/mnt) continue;; esac; cp -a "$x" /run/lower/; done
+      mkdir -p /run/lower/proc /run/lower/sys /run/lower/dev /run/lower/run /run/lower/mnt /run/lower/media /run/lower/tmp
+    fi
+    # accounts: a kept /etc/passwd (group, shadow ...) would hide every account a newer image added - system users
+    # like lightdm, the desktop user.  Merge: every account of the image; passwd/group take the image's version of
+    # system accounts (id < 1000) and your kept version of your own; shadow/gshadow (passwords) keep your version.
+    for f in passwd group shadow gshadow; do
+      [ -f "$U/etc/$f" ] && [ -f "/run/lower/etc/$f" ] || continue
+      case $f in passwd|group) idcol=3;; *) idcol=0;; esac
+      awk -F: -v c="$idcol" 'NR==FNR { img[$1] = $0; ord[++n] = $1; next }
+        { up[$1] = $0; if (!($1 in img)) extra[++m] = $1 }
+        END { for (i = 1; i <= n; i++) { k = ord[i]; split(up[k], a, ":")
+                print ((k in up) && (c == 0 || a[c] + 0 >= 1000)) ? up[k] : img[k] }
+              for (j = 1; j <= m; j++) print up[extra[j]] }' "/run/lower/etc/$f" "$U/etc/$f" > "$U/etc/$f.merged" &&
+        mv "$U/etc/$f.merged" "$U/etc/$f" && chmod "$(stat -c %a "/run/lower/etc/$f")" "$U/etc/$f"
+    done
+    if mount -t overlay overlay -o lowerdir=/run/lower,upperdir=/run/persist/timeos-live/upper,workdir=/run/persist/timeos-live/work /mnt/root; then
+      echo "$PDISK" > /run/timeos-persist
+      switch_to /mnt/root
+    fi
+    log "overlay failed - pure live mode"; umount /run/persist
+  else
+    log "live mode: running from RAM, no disk is used"
+  fi
+  ram_root
+fi
+
+# ---- the system disk ----
+# 1. a disk labelled TIMEOS (or MYOS, before the rename): timeOS's own.  The boot media is never a candidate.
+LABEL=TIMEOS
+DISK=
+candidates() { for d in $(blockdevs); do [ "$d" = "$MEDIA" ] && continue; case "$d" in /dev/sr*) continue;; esac; echo "$d"; done; }
+# ... or a partition labelled TIMEOS-ROOT: what timeos-install makes
+parts() { for b in /sys/class/block/*; do [ -f "$b/partition" ] && echo "/dev/${b##*/}"; done; }
+for i in 1 2 3 4 5; do                   # disks may still be appearing
+  for d in $(candidates) $(parts); do
+    # ext4 label: 16 bytes at offset 1144 (superblock at 1024 + 120) - read directly, no extra tools needed
+    l=$(dd if="$d" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0')
+    [ -n "$INVM" ] && [ "$l" != TIMEOS-ROOT ] && continue      # in a VM: only what timeos-install made
+    if [ "$l" = "$LABEL" ] || [ "$l" = MYOS ] || [ "$l" = TIMEOS-ROOT ]; then DISK=$d; break 2; fi
+  done
+  sleep 1
+done
+# 2. none yet: a COMPLETELY blank disk (first MB all zeros - never a disk with a partition table or data) can become
+#    one, only after you type YES on the screen, and never inside a VM.
+#    Only when the boot entry asks for it (timeos.autoinstall) - installing is timeos-install's job now.
+if [ -z "$DISK" ] && [ -z "$INVM" ] && grep -qw timeos.autoinstall /proc/cmdline; then
+  for d in $(candidates); do
+    [ "$(head -c 1048576 "$d" 2>/dev/null | tr -d '\0' | wc -c)" = 0 ] || continue
+    n=${d##*/}; gb=$(( $(cat "/sys/block/$n/size" 2>/dev/null || echo 0) / 2097152 ))
+    model=$(cat "/sys/block/$n/device/model" 2>/dev/null | sed 's/ *$//')
+    if true; then
+      {
+        echo; echo "timeOS found a completely blank disk:  $d   ${gb} GB   ${model:-unknown model}"
+        echo "It can become timeOS's system disk (formatted as ext4 - anything on it would be lost)."
+        printf "Type YES to use it, or just press Enter to run from RAM instead: "
+      } > /dev/console
+      read -r -t 120 answer < /dev/console || answer=
+      [ "$answer" = YES ] || { log "blank disk $d left alone"; continue; }
+    fi
+    log "formatting blank disk $d (${gb} GB) as ext4 ($LABEL)"
+    mkfs.ext4 -q -L "$LABEL" "$d" && DISK=$d && break
+  done
+fi
+
+[ -n "$DISK" ] && ! grep -qw timeos.kexec /proc/cmdline && fsck_ext4 "$DISK"   # (after kexec: checked a moment ago)
+if [ -z "$DISK" ] || ! mount -t ext4 -o noatime "$DISK" /mnt/disk; then
+  log "no system disk - running from RAM, nothing survives a reboot"
+  ram_root
+fi
+log "system disk $DISK mounted"
+
+# A system installed by an image built on another C library (musl, before the move to glibc): its programs and
+# packages can't run on this base.  Set it aside on the disk (nothing is deleted) and install fresh below;
+# /root and /home stay where they are.
+if [ -f /mnt/disk/etc/myos-build ] && [ "$(cat /mnt/disk/etc/timeos-libc 2>/dev/null)" != "$LIBC" ]; then
+  OLDSYS=/mnt/disk/old-system-$(cat /mnt/disk/etc/myos-build)
+  log "the disk's system is musl-based, this image is $LIBC: moving it to ${OLDSYS#/mnt/disk} and installing fresh"
+  mkdir -p "$OLDSYS"
+  for x in bin sbin lib lib32 lib64 usr etc var boot opt; do
+    if [ -e "/mnt/disk/$x" ] || [ -L "/mnt/disk/$x" ]; then mv "/mnt/disk/$x" "$OLDSYS/"; fi
+  done
+fi
+
+# The kernel installed on the disk (tpm package "linux") is the one to run.  If the CD started a different one,
+# switch to the disk's kernel with kexec (same CD initrd, same command line).  Boot entry "recovery" skips this.
+# Only for a kernel you built yourself (tpm kernel build: "-local") or one newer than this image's.  An older
+# one is left over from the previous image: booting it (with a screen kexec can't hand over, and without the
+# newer drivers) gave a black screen on real PCs - stage 2 replaces that package with this image's instead.
+KV=/mnt/disk/boot/timeos
+DKV=$(sed -n 's/^version=//p' /mnt/disk/var/lib/tpm/installed/linux.info 2>/dev/null)
+DKR=$(echo "$DKV" | sed -n 's/.*-r\([0-9][0-9]*\)$/\1/p'); CDR=$(uname -v | sed -n 's/^#\([0-9][0-9]*\).*/\1/p')
+keep_disk_kernel() { case "$DKV" in *-local) return 0;; esac; [ -n "$DKR" ] && [ -n "$CDR" ] && [ "$DKR" -gt "$CDR" ]; }
+if [ -f "$KV/vmlinuz" ] && keep_disk_kernel && ! grep -qwE 'timeos.kexec|timeos.nokexec' /proc/cmdline &&
+   [ "$(cat "$KV/version" 2>/dev/null)" != "$(uname -v)" ] && command -v kexec >/dev/null; then
+  mkdir -p /mnt/cd
+  if [ -n "$MEDIA" ] && mount -t iso9660 -o ro "$MEDIA" /mnt/cd 2>/dev/null; then
+    log "switching to the disk's kernel $(cat "$KV/release" 2>/dev/null) $(cut -d' ' -f1 "$KV/version" 2>/dev/null) (kexec)"
+    cp "$KV/vmlinuz" /run/vmlinuz && cp /mnt/cd/boot/initrd.img /run/initrd.img
+    umount /mnt/cd; sync; umount /mnt/disk
+    kexec -l /run/vmlinuz --initrd=/run/initrd.img --command-line="$(cat /proc/cmdline) timeos.kexec" && kexec -e
+    log "kexec failed - staying on the CD's kernel"
+    rm -f /run/vmlinuz /run/initrd.img
+    mount -t ext4 -o noatime "$DISK" /mnt/disk || ram_root
+  fi
+fi
+
+# Install / update.  A new image (different build id) refreshes system files; your files, /etc changes and
+# packages installed with tpm stay.  The tpm database merges: new base list, your installed packages kept.
+BUILD=$(cat /etc/myos-build 2>/dev/null)
+UPDATED=
+if [ "$(cat /mnt/disk/etc/myos-build 2>/dev/null)" != "$BUILD" ]; then
+  UPDATED=1
+  if [ -f /mnt/disk/etc/myos-build ]; then log "updating system files from the new image"; else log "first boot: installing timeOS onto $DISK"; fi
+  for x in /*; do
+    case "$x" in /proc|/sys|/dev|/run|/mnt|/media|/tmp|/root|/home|/etc|/var|/init) continue;; esac
+    cp -a "$x" /mnt/disk/
+  done
+  mkdir -p /mnt/disk/proc /mnt/disk/sys /mnt/disk/dev /mnt/disk/run /mnt/disk/mnt /mnt/disk/media /mnt/disk/tmp
+  chmod 1777 /mnt/disk/tmp
+  [ -d /mnt/disk/root ] || cp -a /root /mnt/disk/
+  [ -d /mnt/disk/home ] || cp -a /home /mnt/disk/
+  # /etc and /var: add what is new, keep what you changed; ours always wins for the timeOS files themselves
+  cp -an /etc /var /mnt/disk/ 2>/dev/null
+  mkdir -p /mnt/disk/etc/profile.d
+  cp -a /etc/profile.d/tm.sh /mnt/disk/etc/profile.d/ 2>/dev/null
+  cp -a /etc/myos-build /mnt/disk/etc/ 2>/dev/null
+  rm -f /mnt/disk/etc/tm.sh                     # stray copy from an earlier version of this script
+  cp -a /var/lib/tpm/base /var/lib/tpm/provides /mnt/disk/var/lib/tpm/ 2>/dev/null
+  sync
+fi
+
+switch_to /mnt/disk

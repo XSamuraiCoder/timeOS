@@ -1,0 +1,864 @@
+#!/usr/bin/python3
+# timeos-install-ui - the graphical timeOS installer (GTK 3).
+# A step-by-step wizard: Welcome, Language & keyboard, Time zone, Your account, Install type, Location, Desktop,
+# Summary, Installing, Finished.
+# The real work is done by the shell backend:  timeos-install --run MODE DEVICE DESKTOP SETTINGS
+# SETTINGS is a root-only (0600) file of shell assignments - the account, password, computer name, language,
+# keyboard and time zone - so the password never appears on a command line.  The backend deletes it once read.
+# Its output is shown live; lines starting with @@ are messages for this window:
+#   @@PCT n      copy progress in percent      @@ERROR text   the install failed
+#   @@DONE dev|how  the install finished
+# Started by timeos-install (already as root, with MDEV = the boot media device).
+import glob, json, os, re, shlex, subprocess, sys, threading
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Pango
+
+BACKEND = "/usr/bin/timeos-install"
+SETTINGS = "/run/timeos-install.settings"
+STEPS = ["Welcome", "Language & keyboard", "Time zone", "Your account", "Install type", "Location", "Desktop",
+         "Summary", "Installing", "Finished"]
+(P_WELCOME, P_LANG, P_TZ, P_ACCOUNT, P_TYPE, P_LOCATION, P_DESKTOP, P_SUMMARY, P_INSTALL, P_FINISH) = range(10)
+
+CSS = b"""
+.sidebar { background-color: #101827; }
+.sidebar label { color: #8996ad; }
+.brand { color: #56d6b2; font-size: 22px; font-weight: 800; }
+.brand-sub { color: #b7c2d6; font-size: 11px; }
+.step { padding: 7px 14px; border-radius: 8px; }
+.step-current { background-color: #1d3b33; }
+.step-current label { color: #ffffff; font-weight: bold; }
+.step-done label { color: #56d6b2; }
+.page-title { font-size: 20px; font-weight: bold; }
+.dim { opacity: 0.7; }
+.warn { color: #d9534f; font-weight: bold; }
+.card { border: 1px solid alpha(currentColor, 0.18); border-radius: 10px; padding: 12px; }
+.bottombar { border-top: 1px solid alpha(currentColor, 0.12); padding: 10px 16px; }
+.summary-key { font-weight: bold; }
+progressbar trough { min-height: 10px; border-radius: 5px; }
+progressbar progress { min-height: 10px; border-radius: 5px; background-color: #56d6b2; border-color: #56d6b2; }
+"""
+
+
+# ---------- what the system offers: languages, keyboard layouts, time zones ----------
+def read_locales():
+    """[(locale, label)] - the UTF-8 locales glibc can generate, labelled with their title when known."""
+    names = []
+    try:
+        with open("/usr/share/i18n/SUPPORTED") as f:
+            for line in f:
+                p = line.split()
+                if len(p) == 2 and p[1] == "UTF-8" and p[0].endswith(".UTF-8"):
+                    names.append(p[0])
+    except OSError:
+        names = ["en_US.UTF-8", "en_GB.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8",
+                 "pt_BR.UTF-8", "nl_NL.UTF-8", "pl_PL.UTF-8", "ru_RU.UTF-8", "ja_JP.UTF-8", "zh_CN.UTF-8"]
+    res = []
+    for n in names:
+        title = ""
+        try:
+            with open("/usr/share/i18n/locales/" + n.split(".")[0], errors="replace") as f:
+                for line in f:
+                    m = re.match(r'^title\s+"(.*)"', line)
+                    if m:
+                        title = m.group(1).replace(" locale for ", " - ").replace("locale for ", "")
+                        break
+        except OSError:
+            pass
+        res.append((n, "%s   %s" % (n, title) if title else n))
+    res.append(("C.UTF-8", "C.UTF-8   plain (no language)"))
+    return res
+
+
+def read_keyboards():
+    """[(key, label)] - X keyboard layouts ('de') and their variants ('de:nodeadkeys')."""
+    layouts, variants, sect = [], [], None
+    try:
+        with open("/usr/share/X11/xkb/rules/base.lst", errors="replace") as f:
+            for line in f:
+                if line.startswith("! "):
+                    sect = line[2:].strip()
+                    continue
+                m = re.match(r"^\s+(\S+)\s+(.*)$", line)
+                if not m:
+                    continue
+                if sect == "layout":
+                    layouts.append((m.group(1), m.group(2).strip()))
+                elif sect == "variant":
+                    lay, _, desc = m.group(2).partition(": ")
+                    variants.append((lay + ":" + m.group(1), desc.strip()))
+    except OSError:
+        layouts = [("us", "English (US)"), ("gb", "English (UK)"), ("de", "German"), ("fr", "French"),
+                   ("es", "Spanish"), ("it", "Italian")]
+    out = sorted(layouts, key=lambda x: x[1].lower())
+    names = dict(layouts)
+    for key, desc in variants:
+        if key.split(":")[0] in names:
+            out.append((key, desc))
+    return out
+
+
+def read_timezones():
+    zones = set()
+    for tab in ("/usr/share/zoneinfo/zone1970.tab", "/usr/share/zoneinfo/zone.tab"):
+        try:
+            with open(tab) as f:
+                for line in f:
+                    if not line.startswith("#"):
+                        p = line.split("\t")
+                        if len(p) >= 3:
+                            zones.add(p[2].strip())
+        except OSError:
+            pass
+    zones.add("UTC")
+    return [(z, z.replace("_", " ")) for z in sorted(zones)]
+
+
+def current_timezone():
+    t = os.path.realpath("/etc/localtime")
+    return t.split("/zoneinfo/", 1)[1] if "/zoneinfo/" in t else "UTC"
+
+
+def windows_present():
+    try:
+        out = subprocess.run(["lsblk", "-rno", "FSTYPE"], capture_output=True, text=True, timeout=10).stdout
+        return "ntfs" in out.split()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def taken_names():
+    try:
+        with open("/etc/passwd") as f:
+            return {l.split(":")[0] for l in f if l.strip()} - {"timeos"}
+    except OSError:
+        return {"root"}
+
+
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+# the keyboard that usually goes with a locale's country (when it isn't simply the country code)
+COUNTRY_KBD = {"US": "us", "GB": "gb", "IE": "ie", "AU": "us", "CA": "ca", "NZ": "us", "IN": "in", "ZA": "us",
+               "AT": "at", "CH": "ch", "BE": "be", "BR": "br", "PT": "pt", "MX": "latam", "AR": "latam",
+               "CO": "latam", "CL": "latam", "JP": "jp", "KR": "kr", "CN": "cn", "TW": "tw", "DK": "dk",
+               "SE": "se", "NO": "no", "FI": "fi", "CZ": "cz", "SK": "sk", "GR": "gr", "IL": "il", "UA": "ua"}
+
+
+class SearchList(Gtk.Box):
+    """A search field over a long list (languages, keyboards, time zones).  on_pick(key) when one is picked."""
+
+    def __init__(self, items, placeholder, on_pick=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.on_pick = on_pick
+        self.search = Gtk.SearchEntry(placeholder_text=placeholder)
+        self.search.connect("search-changed", lambda *_: self.lb.invalidate_filter())
+        self.pack_start(self.search, False, False, 0)
+        sw = Gtk.ScrolledWindow(); sw.set_vexpand(True); sw.set_shadow_type(Gtk.ShadowType.IN)
+        self.lb = Gtk.ListBox(); self.lb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.lb.set_filter_func(self._filter)
+        self.lb.connect("row-selected", self._picked)
+        self.rows = {}
+        for key, label in items:
+            row = Gtk.ListBoxRow(); row.key = key; row.text = (key + " " + label).lower()
+            lab = Gtk.Label(label=label, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            lab.set_margin_start(8); lab.set_margin_end(8); lab.set_margin_top(4); lab.set_margin_bottom(4)
+            row.add(lab); self.lb.add(row); self.rows[key] = row
+        sw.add(self.lb); self.sw = sw
+        self.pack_start(sw, True, True, 0)
+
+    def _filter(self, row):
+        words = self.search.get_text().lower().split()
+        return all(w in row.text for w in words)
+
+    def _picked(self, _lb, row):
+        if row is not None and self.on_pick:
+            self.on_pick(row.key)
+
+    def select(self, key):
+        row = self.rows.get(key)
+        if row is None:
+            return False
+        self.lb.select_row(row)
+        GLib.idle_add(self._scroll_to, row)
+        return True
+
+    def _scroll_to(self, row):
+        a = row.get_allocation(); adj = self.sw.get_vadjustment()
+        if a.y >= 0:
+            adj.set_value(max(0, a.y - adj.get_page_size() / 2))
+        return False
+
+    def selected(self):
+        row = self.lb.get_selected_row()
+        return row.key if row else None
+
+
+def human(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" if unit in ("B", "KB", "MB") else "%.1f %s") % (n, unit)
+        n /= 1024
+
+
+MIN_SIZE = 6 * 1024 ** 3          # the installed system needs about 4 GB; leave room to use it
+
+
+def flatten(devs, parent=None):
+    for d in devs or []:
+        d = dict(d)
+        if not d.get("pkname"):
+            d["pkname"] = parent
+        yield d
+        yield from flatten(d.get("children"), d["name"])
+
+
+def read_lsblk():
+    try:
+        out = subprocess.run(["lsblk", "-J", "-b", "-o", "NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL,PKNAME,MOUNTPOINT,RM,RO"],
+                             capture_output=True, text=True, timeout=15).stdout
+        return json.loads(out).get("blockdevices") or []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+SYSTEM_MOUNTS = ("/run/persist", "/run/isohost", "/run/lower", "/run/rw", "/media/cdrom")
+
+
+def mounted_at(d):
+    """Where d is mounted by timeOS itself (the running system needs it), else None.  Mounts the desktop made when
+    you opened a drive (/run/media/USER/..., /media/...) and swap don't count: the installer releases them."""
+    m = d.get("mountpoint")
+    if not m:
+        return None
+    if m in ("/", "/run/media", "/boot") or m.startswith(SYSTEM_MOUNTS):
+        return m
+    return None
+
+
+def auto_mounted(d):
+    m = d.get("mountpoint")
+    return m if m and not mounted_at(d) else None
+
+
+def list_devices(kind, tree=None):
+    """kind 'disk' or 'part'.  Every disk / partition, each with the reason it can't be used (None = usable).
+    Only what really holds the running system is refused: the boot media itself (a partition) or, for erasing a whole
+    disk, the disk it is on - other partitions of that disk (next to Windows, say) can be installed to."""
+    top = read_lsblk() if tree is None else tree
+    devs = list(flatten(top))
+    media = os.path.basename(os.environ.get("MDEV", "") or "")
+    by_name = {d["name"]: d for d in devs}
+    media_disk = (by_name.get(media) or {}).get("pkname") or media
+    res = []
+    for d in devs:
+        name, typ = d["name"], d.get("type")
+        if name.startswith(("loop", "sr", "zram", "ram", "fd")) or typ in ("rom", "loop"):
+            continue
+        if kind == "disk" and typ != "disk":
+            continue
+        if kind == "part" and typ != "part":
+            continue
+        size = int(float(d.get("size") or 0))
+        label = (d.get("label") or "").upper()
+        reason = None
+        if str(d.get("ro")) in ("1", "True", "true"):
+            reason = "read-only"
+        elif kind == "part":
+            if media and name == media:
+                reason = "timeOS is running from this partition"
+            elif mounted_at(d):
+                reason = "holds your kept live changes" if label in ("TIMEOS", "MYOS") else                     "in use (mounted at %s)" % mounted_at(d)
+            elif (d.get("fstype") or "") == "swap":
+                reason = None
+            elif size < 64 * 1024 ** 2:
+                continue                       # extended-partition stubs, reserved/EFI odds and ends: not offered
+            if reason is None and size < MIN_SIZE:
+                reason = "too small (needs 6 GB)"
+        else:
+            parts = list(flatten(d.get("children"), name))
+            busy = [c for c in parts if mounted_at(c)]
+            if media and name == media_disk:
+                reason = "timeOS is running from this disk"
+            elif busy:
+                c = busy[0]
+                lab = (c.get("label") or "").upper()
+                reason = ("holds your kept live changes (/dev/%s)" % c["name"]) if lab in ("TIMEOS", "MYOS") else                     "in use: /dev/%s is mounted at %s" % (c["name"], mounted_at(c))
+            elif size == 0:
+                reason = "no medium"
+            elif size < MIN_SIZE:
+                reason = "too small (needs 6 GB)"
+        d["reason"] = reason
+        if not reason:
+            am = [auto_mounted(c) for c in ([d] + list(flatten(d.get("children"), name)))]
+            am = [m for m in am if m]
+            d["note"] = ("open in the desktop (%s) - it is closed before installing" % am[0]) if am else None
+        res.append(d)
+    res.sort(key=lambda x: (x["reason"] is not None, x["name"]))
+    return res
+
+
+
+class Installer(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Install timeOS")
+        self.set_default_size(940, 620)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_icon_name("drive-harddisk")
+        self.connect("delete-event", self.on_close)
+        self.mode = 1          # 1 whole disk, 2 one partition
+        self.dev = None
+        self.de = "plasma"     # plasma / text
+        self.installing = False
+        self.result = None
+        self.kbd_touched = False     # the keyboard follows the language until it is picked by hand
+        self.user_touched = False    # the user name follows the full name until it is typed by hand
+
+        prov = Gtk.CssProvider(); prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.add(root)
+
+        # ---- left: brand + steps ----
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        side.get_style_context().add_class("sidebar")
+        side.set_size_request(210, -1)
+        brand = Gtk.Label(label="timeOS", xalign=0); brand.get_style_context().add_class("brand")
+        sub = Gtk.Label(label="Setup", xalign=0); sub.get_style_context().add_class("brand-sub")
+        bb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL); bb.set_margin_start(20); bb.set_margin_top(24); bb.set_margin_bottom(22)
+        bb.pack_start(brand, False, False, 0); bb.pack_start(sub, False, False, 0)
+        side.pack_start(bb, False, False, 0)
+        self.step_rows = []
+        for name in STEPS:
+            box = Gtk.Box(); box.get_style_context().add_class("step")
+            box.set_margin_start(10); box.set_margin_end(10)
+            lab = Gtk.Label(label=name, xalign=0); box.pack_start(lab, True, True, 0)
+            side.pack_start(box, False, False, 0)
+            self.step_rows.append(box)
+        root.pack_start(side, False, False, 0)
+
+        # ---- right: pages + buttons ----
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.pack_start(right, True, True, 0)
+        self.stack = Gtk.Stack(); self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(180)
+        right.pack_start(self.stack, True, True, 0)
+
+        bar = Gtk.Box(spacing=8); bar.get_style_context().add_class("bottombar")
+        self.btn_cancel = Gtk.Button(label="Cancel"); self.btn_cancel.connect("clicked", lambda *_: self.on_close())
+        self.btn_back = Gtk.Button(label="Back"); self.btn_back.connect("clicked", self.go_back)
+        self.btn_next = Gtk.Button(label="Next"); self.btn_next.connect("clicked", self.go_next)
+        self.btn_next.get_style_context().add_class("suggested-action")
+        bar.pack_start(self.btn_cancel, False, False, 0)
+        bar.pack_end(self.btn_next, False, False, 0)
+        bar.pack_end(self.btn_back, False, False, 0)
+        right.pack_start(bar, False, False, 0)
+
+        self.pages = [self.page_welcome(), self.page_lang(), self.page_tz(), self.page_account(), self.page_type(),
+                      self.page_location(), self.page_desktop(), self.page_summary(), self.page_install(),
+                      self.page_finish()]
+        for i, p in enumerate(self.pages):
+            self.stack.add_named(p, str(i))
+        self.idx = P_WELCOME
+        self.show_all()
+        # defaults: the live session's language, time zone
+        lang = os.environ.get("LANG", "")
+        if lang.startswith(("C.", "POSIX")) or not self.loc_list.select(lang):
+            self.loc_list.select("en_US.UTF-8")
+        self.kbd_list.select(self.kbd_for_locale(self.loc_list.selected() or "en_US.UTF-8"))
+        self.tz_list.select(current_timezone()) or self.tz_list.select("UTC")
+        self.update()
+
+    # ---------- helpers ----------
+    def page(self, title, subtitle=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, "set_margin_" + side)(30)
+        t = Gtk.Label(label=title, xalign=0); t.get_style_context().add_class("page-title")
+        box.pack_start(t, False, False, 0)
+        if subtitle:
+            s = Gtk.Label(label=subtitle, xalign=0, wrap=True); s.get_style_context().add_class("dim")
+            box.pack_start(s, False, False, 0)
+        return box
+
+    def choice(self, group, title, desc, icon, on):
+        btn = Gtk.RadioButton.new_from_widget(group)
+        inner = Gtk.Box(spacing=14)
+        img = Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DIALOG)
+        txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        a = Gtk.Label(xalign=0); a.set_markup("<b>%s</b>" % GLib.markup_escape_text(title))
+        b = Gtk.Label(label=desc, xalign=0, wrap=True); b.get_style_context().add_class("dim")
+        txt.pack_start(a, False, False, 0); txt.pack_start(b, False, False, 0)
+        inner.pack_start(img, False, False, 0); inner.pack_start(txt, True, True, 0)
+        btn.add(inner); btn.get_style_context().add_class("card")
+        btn.connect("toggled", lambda w: w.get_active() and on())
+        return btn
+
+    def kbd_for_locale(self, loc):
+        m = re.match(r"^([a-z]+)_([A-Z]+)", loc or "")
+        if not m:
+            return "us"
+        lang, country = m.groups()
+        for k in (COUNTRY_KBD.get(country), country.lower(), lang):
+            if k and k in self.kbd_list.rows:
+                return k
+        return "us"
+
+    # ---------- pages ----------
+    def page_welcome(self):
+        p = self.page("Welcome to timeOS")
+        logo = Gtk.Image.new_from_icon_name("drive-harddisk", Gtk.IconSize.DIALOG); logo.set_pixel_size(96)
+        p.pack_start(logo, False, False, 18)
+        txt = Gtk.Label(wrap=True, xalign=0)
+        txt.set_markup("This installs the timeOS you are running right now onto a disk or partition, so the "
+                       "computer starts it without the boot media.\n\n"
+                       "The packages and system settings of this live session come along. The live user is "
+                       "replaced by your own account; your files from the live session move into it.\n\n"
+                       "<b>Before you begin:</b> back up anything important on the disk you are going to use.")
+        p.pack_start(txt, False, False, 0)
+        return p
+
+    def page_lang(self):
+        p = self.page("Language and keyboard", "The language of the installed system, and your keyboard layout.")
+        cols = Gtk.Box(spacing=18, homogeneous=True); cols.set_vexpand(True)
+        a = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        la = Gtk.Label(xalign=0); la.set_markup("<b>Language</b>"); a.pack_start(la, False, False, 0)
+        self.loc_list = SearchList(read_locales(), "Search languages (e.g. german, en_GB)", self.on_locale)
+        a.pack_start(self.loc_list, True, True, 0)
+        b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        lb = Gtk.Label(xalign=0); lb.set_markup("<b>Keyboard layout</b>"); b.pack_start(lb, False, False, 0)
+        self.kbd_list = SearchList(read_keyboards(), "Search layouts (e.g. french, dvorak)", self.on_kbd)
+        self.kbd_list.lb.connect("button-press-event", lambda *_: setattr(self, "kbd_touched", True))
+        self.kbd_list.search.connect("changed", lambda *_: setattr(self, "kbd_touched", True))
+        b.pack_start(self.kbd_list, True, True, 0)
+        cols.pack_start(a, True, True, 0); cols.pack_start(b, True, True, 0)
+        p.pack_start(cols, True, True, 0)
+        return p
+
+    def page_tz(self):
+        p = self.page("Time zone", "Where are you? The clock follows this time zone.")
+        self.tz_list = SearchList(read_timezones(), "Search (e.g. Berlin, New York, Denver)", lambda *_: self.update())
+        p.pack_start(self.tz_list, True, True, 0)
+        self.hw_local = Gtk.CheckButton(label="Windows is installed on this computer too (keep the hardware "
+                                              "clock in local time, the way Windows does)")
+        self.hw_local.set_active(windows_present())
+        p.pack_start(self.hw_local, False, False, 0)
+        return p
+
+    def page_account(self):
+        p = self.page("Your account", "You log in with this account. It can also administer the computer "
+                                      "(sudo, with this password).")
+        g = Gtk.Grid(column_spacing=14, row_spacing=10)
+        self.e_full = Gtk.Entry(placeholder_text="e.g. Alex Smith")
+        self.e_user = Gtk.Entry(placeholder_text="lower-case, e.g. alex")
+        self.e_host = Gtk.Entry(text="timeos")
+        self.e_pw1 = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD)
+        self.e_pw2 = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD)
+        rows = [("Your name", self.e_full), ("User name", self.e_user), ("Computer name", self.e_host),
+                ("Password", self.e_pw1), ("Password again", self.e_pw2)]
+        for i, (k, w) in enumerate(rows):
+            g.attach(Gtk.Label(label=k, xalign=1), 0, i, 1, 1)
+            w.set_hexpand(True); w.set_width_chars(32)
+            g.attach(w, 1, i, 1, 1)
+        self.e_full.connect("changed", self.on_fullname)
+        self.e_user.connect("changed", self.on_username)
+        for w in (self.e_host, self.e_pw1, self.e_pw2):
+            w.connect("changed", lambda *_: self.update())
+        p.pack_start(g, False, False, 6)
+        self.c_auto = Gtk.CheckButton(label="Log me in automatically (no password at the login screen)")
+        self.c_root = Gtk.CheckButton(label="Use this password for the administrator account (root) too - "
+                                            "otherwise root stays locked and you use sudo")
+        p.pack_start(self.c_auto, False, False, 0); p.pack_start(self.c_root, False, False, 0)
+        self.acc_msg = Gtk.Label(xalign=0, wrap=True); self.acc_msg.get_style_context().add_class("warn")
+        p.pack_start(self.acc_msg, False, False, 6)
+        return p
+
+    def page_type(self):
+        p = self.page("Install type", "How should timeOS use the drive?")
+        self.rb_disk = self.choice(None, "Erase a disk and install timeOS",
+                                   "The whole disk is erased. timeOS creates its own boot and system partitions.",
+                                   "drive-harddisk", lambda: self.set_mode(1))
+        self.rb_part = self.choice(self.rb_disk, "Install to one partition",
+                                   "Only the partition you pick is formatted. Other partitions, such as Windows, "
+                                   "stay untouched and keep booting.", "drive-multidisk", lambda: self.set_mode(2))
+        p.pack_start(self.rb_disk, False, False, 0); p.pack_start(self.rb_part, False, False, 0)
+        return p
+
+    def page_location(self):
+        p = self.page("Location", "Pick where timeOS goes.")
+        self.loc_sub = p.get_children()[1]
+        sw = Gtk.ScrolledWindow(); sw.set_vexpand(True); sw.set_shadow_type(Gtk.ShadowType.IN)
+        self.devlist = Gtk.ListBox(); self.devlist.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.devlist.connect("row-selected", self.on_dev)
+        sw.add(self.devlist)
+        p.pack_start(sw, True, True, 0)
+        row = Gtk.Box(spacing=8)
+        self.loc_note = Gtk.Label(xalign=0, wrap=True); self.loc_note.get_style_context().add_class("dim")
+        ref = Gtk.Button.new_from_icon_name("view-refresh", Gtk.IconSize.BUTTON); ref.set_tooltip_text("Look again")
+        ref.connect("clicked", lambda *_: self.fill_devices())
+        row.pack_start(self.loc_note, True, True, 0); row.pack_end(ref, False, False, 0)
+        p.pack_start(row, False, False, 0)
+        return p
+
+    def page_desktop(self):
+        p = self.page("Desktop", "What should the installed system start into?")
+        k = self.choice(None, "KDE Plasma", "The full desktop, with the SDDM login screen. Part of this system - "
+                        "nothing to download.", "preferences-desktop", lambda: self.set_de("plasma"))
+        t = self.choice(k, "Text mode", "A text console with a login prompt. Plasma stays installed but doesn't "
+                        "start; the command 'desktop' turns it on later.", "utilities-terminal",
+                        lambda: self.set_de("text"))
+        for w in (k, t):
+            p.pack_start(w, False, False, 0)
+        return p
+
+    def page_summary(self):
+        p = self.page("Summary", "Check that everything is right. Nothing has been changed yet.")
+        self.sum_grid = Gtk.Grid(column_spacing=24, row_spacing=8); self.sum_grid.get_style_context().add_class("card")
+        p.pack_start(self.sum_grid, False, False, 6)
+        self.sum_warn = Gtk.Label(xalign=0, wrap=True); self.sum_warn.get_style_context().add_class("warn")
+        p.pack_start(self.sum_warn, False, False, 6)
+        self.sum_ok = Gtk.CheckButton(label="I understand, install timeOS now")
+        self.sum_ok.connect("toggled", lambda *_: self.update())
+        p.pack_start(self.sum_ok, False, False, 0)
+        return p
+
+    def page_install(self):
+        p = self.page("Installing timeOS", "This takes a few minutes. Please don't turn off the computer.")
+        self.status = Gtk.Label(label="Starting ...", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.bar = Gtk.ProgressBar(); self.bar.set_show_text(True)
+        p.pack_start(self.status, False, False, 10); p.pack_start(self.bar, False, False, 0)
+        exp = Gtk.Expander(label="Details"); exp.set_vexpand(True)
+        sw = Gtk.ScrolledWindow(); sw.set_vexpand(True); sw.set_shadow_type(Gtk.ShadowType.IN)
+        self.log = Gtk.TextView(editable=False, cursor_visible=False, monospace=True)
+        self.log.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sw.add(self.log); exp.add(sw); self.log_exp = exp
+        p.pack_start(exp, True, True, 8)
+        return p
+
+    def page_finish(self):
+        p = self.page("Finished")
+        self.fin_icon = Gtk.Image(); self.fin_icon.set_pixel_size(80)
+        self.fin_text = Gtk.Label(wrap=True, xalign=0, selectable=True)
+        p.pack_start(self.fin_icon, False, False, 16); p.pack_start(self.fin_text, False, False, 0)
+        return p
+
+    # ---------- state ----------
+    def on_locale(self, key):
+        if not self.kbd_touched:
+            self.kbd_list.select(self.kbd_for_locale(key))
+        self.update()
+
+    def on_kbd(self, _key):
+        self.update()
+
+    def on_fullname(self, *_):
+        if not self.user_touched:
+            first = (self.e_full.get_text().strip().split() or [""])[0].lower()
+            first = re.sub(r"[^a-z0-9_-]", "", first)
+            if first and not first[0].isalpha():
+                first = "u" + first
+            self._setting_user = True
+            self.e_user.set_text(first[:32])
+            self._setting_user = False
+        self.update()
+
+    def on_username(self, *_):
+        if not getattr(self, "_setting_user", False):
+            self.user_touched = True
+        self.update()
+
+    def account_problem(self):
+        u = self.e_user.get_text()
+        if not self.e_full.get_text().strip():
+            return "Type your name."
+        if not USER_RE.match(u):
+            return "The user name: lower-case letters, digits, - and _, starting with a letter."
+        if u in taken_names():
+            return "'%s' is a system account - choose another user name." % u
+        if not HOST_RE.match(self.e_host.get_text()):
+            return "The computer name: letters, digits and -, up to 63 characters."
+        if not self.e_pw1.get_text():
+            return "Choose a password."
+        if self.e_pw1.get_text() != self.e_pw2.get_text():
+            return "The two passwords are not the same."
+        return None
+
+    def set_mode(self, m):
+        if self.mode != m:
+            self.mode, self.dev = m, None
+        self.update()
+
+    def set_de(self, d):
+        self.de = d
+
+    def fill_devices(self):
+        for c in self.devlist.get_children():
+            self.devlist.remove(c)
+        self.dev = None
+        kind = "disk" if self.mode == 1 else "part"
+        self.loc_sub.set_text("Pick the disk to erase." if self.mode == 1 else "Pick the partition to format.")
+        devs = list_devices(kind)
+        for d in devs:
+            row = Gtk.ListBoxRow(); row.dev = d["name"]
+            box = Gtk.Box(spacing=14); box.set_margin_top(8); box.set_margin_bottom(8)
+            box.set_margin_start(10); box.set_margin_end(10)
+            if kind == "disk":
+                icon = "drive-removable-media" if str(d.get("rm")) in ("1", "True", "true") else "drive-harddisk"
+            else:
+                icon = "drive-partition" if Gtk.IconTheme.get_default().has_icon("drive-partition") else "drive-harddisk"
+            box.pack_start(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.DND), False, False, 0)
+            t = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            a = Gtk.Label(xalign=0)
+            where = ("   on /dev/%s" % d["pkname"]) if kind == "part" and d.get("pkname") else ""
+            a.set_markup("<b>/dev/%s</b>   %s%s" % (d["name"], human(d.get("size")), GLib.markup_escape_text(where)))
+            info = [x for x in ((d.get("model") or "").strip(), d.get("fstype") or "", d.get("label") or "") if x]
+            if kind == "disk":
+                n = len([c for c in flatten(d.get("children"), d["name"]) if c.get("type") == "part"])
+                info.append("%d partition%s" % (n, "" if n == 1 else "s") if n else "no partitions")
+            b = Gtk.Label(label="   ·   ".join(info) or "empty", xalign=0)
+            b.get_style_context().add_class("dim")
+            t.pack_start(a, False, False, 0); t.pack_start(b, False, False, 0)
+            if d.get("note"):
+                nl = Gtk.Label(label=d["note"], xalign=0); nl.get_style_context().add_class("dim")
+                t.pack_start(nl, False, False, 0)
+            if d["reason"]:
+                r = Gtk.Label(label="Can't be used: " + d["reason"], xalign=0); r.get_style_context().add_class("warn")
+                t.pack_start(r, False, False, 0)
+                row.set_sensitive(False); row.set_selectable(False); row.set_activatable(False)
+            box.pack_start(t, True, True, 0)
+            row.add(box); self.devlist.add(row)
+        self.devlist.show_all()
+        usable = [d for d in devs if not d["reason"]]
+        if usable:
+            self.loc_note.set_text("%d of %d can be used." % (len(usable), len(devs)))
+            if len(usable) == 1:                      # only one choice: pick it
+                for row in self.devlist.get_children():
+                    if row.get_selectable():
+                        self.devlist.select_row(row); break
+        elif devs:
+            self.loc_note.set_text("None of these can be used - see the reason under each one. "
+                                   + ("Connect another drive." if kind == "disk" else
+                                      "Make a free partition (6 GB or more) first, or erase a whole disk instead."))
+        else:
+            self.loc_note.set_text("No %s found. Connect a drive and press refresh."
+                                   % ("disks" if kind == "disk" else "partitions"))
+        self.update()
+
+
+    def on_dev(self, _lb, row):
+        self.dev = row.dev if row else None
+        self.update()
+
+    def kbd_label(self):
+        k = self.kbd_list.selected() or "us"
+        row = self.kbd_list.rows.get(k)
+        return row.get_child().get_text() if row else k
+
+    def fill_summary(self):
+        for c in self.sum_grid.get_children():
+            self.sum_grid.remove(c)
+        user = "%s (%s)" % (self.e_full.get_text().strip(), self.e_user.get_text())
+        if self.c_auto.get_active():
+            user += ", logged in automatically"
+        rows = [("Account", user),
+                ("Administrator", "root gets the same password" if self.c_root.get_active() else
+                 "you, with sudo (root stays locked)"),
+                ("Computer name", self.e_host.get_text()),
+                ("Language", self.loc_list.selected() or "en_US.UTF-8"),
+                ("Keyboard", self.kbd_label()),
+                ("Time zone", (self.tz_list.selected() or "UTC") +
+                 (", hardware clock in local time" if self.hw_local.get_active() else "")),
+                ("Install type", "Erase the whole disk" if self.mode == 1 else "One partition"),
+                ("Location", "/dev/" + (self.dev or "?")),
+                ("Desktop", {"plasma": "KDE Plasma (SDDM login screen)", "text": "Text mode"}[self.de]),
+                ("Boot loader", "GRUB" + (", with an entry for Windows if it is found" if self.mode == 2 else ""))]
+        for i, (k, v) in enumerate(rows):
+            a = Gtk.Label(label=k, xalign=0); a.get_style_context().add_class("summary-key")
+            self.sum_grid.attach(a, 0, i, 1, 1)
+            self.sum_grid.attach(Gtk.Label(label=v, xalign=0, ellipsize=Pango.EllipsizeMode.END), 1, i, 1, 1)
+        self.sum_grid.show_all()
+        if self.mode == 1:
+            self.sum_warn.set_text("Everything on /dev/%s will be erased." % self.dev)
+        else:
+            self.sum_warn.set_text("/dev/%s will be formatted. The disk's other partitions are kept." % self.dev)
+        self.sum_ok.set_active(False)
+
+    def update(self):
+        for i, row in enumerate(self.step_rows):
+            ctx = row.get_style_context()
+            ctx.remove_class("step-current"); ctx.remove_class("step-done")
+            if i == self.idx:
+                ctx.add_class("step-current")
+            elif i < self.idx:
+                ctx.add_class("step-done")
+        self.stack.set_visible_child_name(str(self.idx))
+        ok = True
+        if self.idx == P_LANG:
+            ok = bool(self.loc_list.selected() and self.kbd_list.selected())
+        elif self.idx == P_TZ:
+            ok = bool(self.tz_list.selected())
+        elif self.idx == P_ACCOUNT:
+            prob = self.account_problem()
+            # (say what is wrong only once something was typed)
+            typed = any(w.get_text() for w in (self.e_full, self.e_pw1, self.e_pw2))
+            self.acc_msg.set_text(prob if prob and typed else "")
+            ok = prob is None
+        elif self.idx == P_LOCATION:
+            ok = self.dev is not None
+        elif self.idx == P_SUMMARY:
+            ok = self.sum_ok.get_active()
+        self.btn_next.set_label({P_SUMMARY: "Install", P_FINISH: "Restart now"}.get(self.idx, "Next"))
+        self.btn_next.set_sensitive(ok and not self.installing and not (self.idx == P_FINISH and not self.result))
+        self.btn_next.set_visible(self.idx != P_INSTALL and not (self.idx == P_FINISH and not self.result))
+        self.btn_back.set_visible(P_WELCOME < self.idx < P_INSTALL)
+        self.btn_cancel.set_label("Close" if self.idx >= P_INSTALL else "Cancel")
+        self.btn_cancel.set_sensitive(not self.installing)
+
+    def go_back(self, *_):
+        if P_WELCOME < self.idx < P_INSTALL:
+            self.idx -= 1
+            self.update()
+
+    def go_next(self, *_):
+        if self.idx == P_FINISH:
+            subprocess.Popen(["reboot"])
+            return
+        if self.idx == P_SUMMARY:
+            self.idx = P_INSTALL; self.update(); self.start_install()
+            return
+        self.idx += 1
+        if self.idx == P_LOCATION:
+            self.fill_devices()
+        if self.idx == P_SUMMARY:
+            self.fill_summary()
+        self.update()
+
+    def on_close(self, *_):
+        if self.installing:
+            return True        # never leave a half-written disk behind a closed window
+        Gtk.main_quit()
+        return False
+
+    # ---------- installing ----------
+    STAGES = [("installing the boot loader package", 0.02), ("partitioning", 0.04), ("formatting", 0.07),
+              ("copying the system", 0.10), ("setting up your account", 0.74),
+              ("setting the computer name", 0.80), ("installing the boot loader", 0.86), ("finishing", 0.96)]
+
+    def write_settings(self):
+        """The answers for the backend, as shell assignments in a file only root can read."""
+        kbd = self.kbd_list.selected() or "us"
+        layout, _, variant = kbd.partition(":")
+        pw = self.e_pw1.get_text()
+        vals = {"TI_FULLNAME": self.e_full.get_text().strip(), "TI_USER": self.e_user.get_text(),
+                "TI_PASSWORD": pw, "TI_ROOTPW": pw if self.c_root.get_active() else "",
+                "TI_HOSTNAME": self.e_host.get_text(), "TI_AUTOLOGIN": "yes" if self.c_auto.get_active() else "no",
+                "TI_LOCALE": self.loc_list.selected() or "en_US.UTF-8", "TI_XKB_LAYOUT": layout,
+                "TI_XKB_VARIANT": variant, "TI_KEYMAP": "", "TI_TIMEZONE": self.tz_list.selected() or "UTC",
+                "TI_HWCLOCK": "localtime" if self.hw_local.get_active() else "utc"}
+        try:
+            os.unlink(SETTINGS)
+        except FileNotFoundError:
+            pass
+        fd = os.open(SETTINGS, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            for k, v in vals.items():
+                f.write("%s=%s\n" % (k, shlex.quote(v)))
+
+    def append_log(self, line):
+        buf = self.log.get_buffer()
+        buf.insert(buf.get_end_iter(), line + "\n")
+        self.log.scroll_to_mark(buf.get_insert(), 0, False, 0, 0)
+
+    def on_line(self, line):
+        if line.startswith("@@PCT "):
+            try:
+                pct = int(line.split()[1])
+            except ValueError:
+                return False
+            self.bar.set_fraction(0.10 + 0.62 * pct / 100)
+            self.bar.set_text("Copying the system ... %d%%" % pct)
+            return False
+        if line.startswith("@@ERROR "):
+            self.result = None
+            self.error = line[8:]
+            return False
+        if line.startswith("@@DONE "):
+            dev, _, how = line[7:].partition("|")
+            self.result = (dev, how)
+            return False
+        self.append_log(line)
+        low = line.lower()
+        for key, frac in self.STAGES:
+            if low.startswith(key.lower()):
+                self.bar.set_fraction(max(self.bar.get_fraction(), frac))
+                self.bar.set_text(None)
+                break
+        if line.strip():
+            s = line.strip().rstrip(". ")
+            self.status.set_text(s[:1].upper() + s[1:])
+        return False
+
+    def start_install(self):
+        self.installing = True; self.error = None; self.result = None
+        self.update()
+        try:
+            self.write_settings()
+        except OSError as e:
+            self.on_line("@@ERROR cannot write the settings: %s" % e)
+            self.finished(1)
+            return
+        cmd = [BACKEND, "--run", str(self.mode), self.dev, self.de, SETTINGS]
+
+        def work():
+            try:
+                pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                for line in pr.stdout:
+                    GLib.idle_add(self.on_line, line.rstrip("\n"))
+                rc = pr.wait()
+            except Exception as e:  # noqa: BLE001
+                GLib.idle_add(self.on_line, "@@ERROR " + str(e)); rc = 1
+            try:
+                os.unlink(SETTINGS)              # (the backend deletes it - unless it stopped before reading it)
+            except OSError:
+                pass
+            GLib.idle_add(self.finished, rc)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finished(self, rc):
+        self.installing = False
+        if self.result and rc == 0:
+            dev, how = self.result
+            self.bar.set_fraction(1.0)
+            self.fin_icon.set_from_icon_name("emblem-ok-symbolic", Gtk.IconSize.DIALOG)
+            self.fin_text.set_markup("<big><b>timeOS is installed on %s.</b></big>\n\n%s\n\nRemove the boot media "
+                                     "before the computer starts again, then log in as <b>%s</b>."
+                                     % (GLib.markup_escape_text(dev), GLib.markup_escape_text(how),
+                                        GLib.markup_escape_text(self.e_user.get_text())))
+            self.idx = P_FINISH
+        else:
+            # stay on this page, so the log of what happened is right there
+            self.result = None
+            msg = getattr(self, "error", None) or "The installer stopped (exit code %d)." % rc
+            self.status.set_markup("<b>The installation failed:</b> " + GLib.markup_escape_text(msg))
+            self.status.get_style_context().add_class("warn")
+            self.bar.set_text("Failed")
+            self.log_exp.set_expanded(True)
+            self.append_log("ERROR: " + msg)
+        self.update()
+        return False
+
+
+def main():
+    if os.geteuid() != 0:
+        print("timeos-install-ui: start it through timeos-install", file=sys.stderr)
+        return 1
+    Installer()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

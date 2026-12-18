@@ -1,0 +1,5 @@
+#!/bin/sh
+# kernel uevent helper (/proc/sys/kernel/hotplug): a device appeared - load the module that drives it.
+# When udev runs (the desktop starts it), udev does this instead and the helper is switched off.
+[ "$ACTION" = add ] && [ -n "$MODALIAS" ] && exec /sbin/modprobe -bq "$MODALIAS"
+exit 0

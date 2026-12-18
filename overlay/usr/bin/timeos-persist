@@ -1,0 +1,24 @@
+#!/bin/sh
+# timeos-persist DEVICE - make a partition (or a whole spare disk) the place where live timeOS keeps your changes:
+# installed packages, settings, files.  It is formatted as ext4 with the label TIMEOS - everything on it is lost.
+# Next boot from the live entries picks it up by itself.
+d=$1
+[ -n "$d" ] || {
+  echo "usage: timeos-persist /dev/PARTITION      (e.g. /dev/sdb1 - see the list below)"
+  echo; lsblk -o NAME,SIZE,FSTYPE,LABEL,MODEL,MOUNTPOINTS 2>/dev/null || cat /proc/partitions
+  exit 1
+}
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }
+[ -b "$d" ] || { echo "$d is not a disk or partition"; exit 1; }
+grep -q "^$d " /proc/mounts && { echo "$d is mounted - not touching it"; exit 1; }
+n=${d##*/}
+media=$(cat /run/timeos-media 2>/dev/null)
+case "$d" in "$media"|"$media"[0-9]*|"$media"p[0-9]*) echo "$d is the timeOS boot media - not touching it"; exit 1;; esac
+[ -d "/sys/class/block/$n" ] && ls /sys/class/block/$n/ 2>/dev/null | grep -q "^${n}[p0-9]" &&
+  { echo "$d holds partitions - pick one of them (e.g. ${d}1) or wipe its partition table first"; exit 1; }
+gb=$(( $(cat "/sys/class/block/$n/size" 2>/dev/null || echo 0) / 2097152 ))
+echo "timeOS will FORMAT $d (${gb} GB, now: $(blkid -o value -s TYPE "$d" 2>/dev/null || echo unknown) $(blkid -o value -s LABEL "$d" 2>/dev/null))"
+echo "Everything on it is lost.  Type YES to continue:"
+read -r a
+[ "$a" = YES ] || { echo "nothing done."; exit 1; }
+mkfs.ext4 -q -L TIMEOS "$d" && echo "done - reboot into 'timeOS live' and your changes will be kept on $d"

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Repair timeOS
+Comment=Fix the packages and boot files of the installed timeOS
+Exec=timeos-recover-gui
+Icon=system-run
+Categories=System;

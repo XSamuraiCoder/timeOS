@@ -1,0 +1,8 @@
+#!/bin/sh
+# poweroff: ask timeOS's init (PID 1) to save the time machine history, flush the disks and go down.
+# "poweroff -f" does it at once - that is what init itself calls at the end.
+case "$1" in
+  -f) [ -x /usr/bin/poweroff ] && /usr/bin/poweroff -f; sync; echo o > /proc/sysrq-trigger; exit 1 ;;
+esac
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+exec kill -USR2 1

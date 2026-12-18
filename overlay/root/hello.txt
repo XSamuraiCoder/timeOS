@@ -1,0 +1,1 @@
+Hello from timeOS. Delete this file, then open Time Machine on the desktop (or type: undo).

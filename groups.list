@@ -1,0 +1,135 @@
+# tpm package groups (like dnf's):  tpm group list / tpm group info ID / tpm group install ID [--with-optional]
+# Each group is a set of separate packages; "optional" ones are only installed with --with-optional.
+# Every package named here must be in the repository (packages.list or packages/).
+
+[desktop]
+name = Desktop
+desc = The XFCE desktop with a terminal, file manager, text editor, image and PDF viewers, archives and fonts
+packages = xfce mesa-dri linux-firmware-intel mousepad ristretto evince xarchiver thunar-archive-plugin galculator xfce4-screenshooter xfce4-taskmanager noto-fonts-ttf
+optional = noto-fonts-emoji vbox-guest linux-firmware-amd
+
+[internet]
+name = Internet
+desc = Web browser and network tools
+packages = firefox curl openssh rsync bind-utils
+optional =
+
+[multimedia]
+name = Multimedia
+desc = Play video and music
+packages = mpv alsa-utils
+optional = ristretto
+
+[cli-tools]
+name = Command Line Tools
+desc = A terminal toolbox: multiplexer, system monitors, search, JSON, editors, archives, manuals
+packages = tmux btop htop ncdu jq ripgrep fd bat fzf neovim tree 7zip zip unzip mdocml man-pages sudo fastfetch
+optional = pciutils usbutils dosfstools git
+
+[development]
+name = Development Tools
+desc = Compilers and tools for building software: gcc, make, cmake, meson, ninja, python3, autotools, debuggers
+packages = devel cmake meson ninja python3 python3-pip pkgconf autoconf automake libtool gdb strace git
+optional = kernel-devel linux-source clang llvm lld mold ccache valgrind patchelf nasm yasm protobuf git-lfs fakeroot python3-devel python3-setuptools python3-wheel python3-virtualenv gobject-introspection vala squashfs-tools rust-analyzer
+
+[tauri]
+name = Tauri
+desc = Everything to build Tauri (and other WebKitGTK) apps: Rust, Node.js, WebKitGTK 4.1, GTK 3, tray icons, SVG, OpenSSL
+packages = devel rust cargo nodejs libwebkit2gtk41-devel gtk+3-devel libsoup3-devel libayatana-appindicator-devel librsvg-devel openssl-devel glib-devel cairo-devel pango-devel gdk-pixbuf-devel atk-devel curl wget file pkgconf
+optional = yarn pnpm rustup rust-analyzer patchelf desktop-file-utils appstream-glib squashfs-tools fakeroot
+
+[build-libs]
+name = Build Libraries
+desc = The -devel headers most software needs to compile: compression, SQLite, XML, X11/Wayland, SDL, Vulkan, sound, USB, images, fonts, GTK 4, Qt 6
+packages = zlib-devel libffi-devel sqlite-devel libxml2-devel libxslt-devel readline-devel bzip2-devel liblzma-devel libzstd-devel libcurl-devel openssl-devel ncurses-devel libX11-devel libXrandr-devel libXi-devel libXcursor-devel libXinerama-devel libxkbcommon-devel wayland-devel wayland-protocols libglvnd-devel vulkan-loader-devel Vulkan-Headers SDL2-devel alsa-lib-devel pipewire-devel dbus-devel eudev-libudev-devel libusb-devel libpng-devel libjpeg-turbo-devel libwebp-devel freetype-devel fontconfig-devel harfbuzz-devel libuuid-devel pcre2-devel gettext-devel
+optional = gtk4-devel libadwaita-devel libwebkitgtk60-devel qt6-base-devel qt6-declarative-devel qt6-tools-devel icu-devel libevent-devel libuv-devel libsodium-devel gmp-devel mpfr-devel libssh2-devel boost-devel fmt-devel libseccomp-devel libcap-devel
+
+[languages]
+name = Programming Languages
+desc = Node.js with npm, Go, and Rust with cargo
+packages = nodejs go rust cargo
+optional =
+
+[virtualbox]
+name = VirtualBox Guest
+desc = Shared clipboard, drag and drop, shared folders and time sync when timeOS runs in VirtualBox
+packages = vbox-guest
+optional =
+
+[wireless]
+name = Wi-Fi and Bluetooth
+desc = Wi-Fi (NetworkManager with its tray icon) and Bluetooth (Blueman), with firmware for Intel, Realtek, Atheros and MediaTek cards
+packages = wireless-setup NetworkManager network-manager-applet wpa_supplicant wireless-regdb bluez blueman linux-firmware-intel linux-firmware-network
+optional = linux-firmware-broadcom
+
+[runtime]
+name = App Runtime
+desc = What apps from elsewhere expect: web engines, GTK 4, Qt 6, Vulkan and video acceleration, sound and video codecs, the libraries converted apps from other distributions need
+packages = tpm-convert deb-compat libwebkit2gtk41 gtk4 libadwaita qt6-base qt6-svg vulkan-loader mesa-vulkan-intel mesa-vaapi intel-media-driver libva SDL2 libopenal ffmpeg gstreamer1 gst-plugins-base1 gst-plugins-good1 gst-libav alsa-plugins-pulseaudio pulseaudio-utils alsa-plugins libsndfile libsamplerate libvorbis libogg opus libflac mpg123 libsoxr libcanberra libsoup3 nss at-spi2-atk libXScrnSaver libXtst libxshmfence libnotify libsecret libayatana-appindicator libcups libxkbcommon libxkbfile xdg-utils libatomic liberation-fonts-ttf
+optional = alsa-plugins-ffmpeg lame speex speexdsp sbc fdk-aac faad2 libopenmpt portaudio libmad wavpack twolame taglib webrtc-audio-processing rtkit libspa-bluetooth libjack-pipewire pamixer playerctl helvum qpwgraph sof-firmware alsa-firmware libwebkitgtk60 qt6-declarative qt6-wayland qt5-svg qt5-wayland mesa-vulkan-radeon libvdpau libva-utils Vulkan-Tools glxinfo mesa-demos SDL2_image SDL2_mixer SDL2_ttf SDL2_net sdl12-compat glfw glew libepoxy libfreeglut glu gst-plugins-bad1 gst-plugins-ugly1 xdg-desktop-portal xdg-desktop-portal-gtk gnome-keyring flatpak noto-fonts-cjk
+
+[office]
+name = Office
+desc = LibreOffice, Thunderbird mail, PDF viewer, scanning
+packages = libreoffice thunderbird zathura zathura-pdf-mupdf simple-scan
+optional = keepassxc cups cups-filters system-config-printer hplip
+
+[creative]
+name = Creative
+desc = Image editing, vector drawing, photo management, video recording and conversion, audio editing
+packages = gimp inkscape shotwell audacity
+optional = obs handbrake
+
+[media-apps]
+name = Media Players
+desc = VLC, music players, webcam, downloaders
+packages = vlc rhythmbox yt-dlp
+optional = strawberry cheese feh
+
+[apps]
+name = More Apps
+desc = Chromium, Telegram, VS Code, editors, torrents, disks
+packages = chromium telegram-desktop vscode geany file-roller gparted
+optional = meld qbittorrent transmission-gtk gnome-disk-utility aria2
+
+[desktop-extras]
+name = Desktop Extras
+desc = Removable drives and phones in the file manager, thumbnails, notifications, power manager, a better menu, more terminals
+packages = thunar-volman gvfs gvfs-mtp tumbler xfce4-whiskermenu-plugin xfce4-notifyd xfce4-power-manager
+optional = picom rofi dunst alacritty kitty xterm terminus-font cantarell-fonts font-awesome6
+
+[system-tools]
+name = System Tools
+desc = Disks and file systems, encryption, network shares, VPN, sensors
+packages = ntfs-3g exfatprogs btrfs-progs xfsprogs cryptsetup lvm2 smartmontools lm_sensors net-tools traceroute
+optional = nfs-utils samba cifs-utils wireguard-tools openvpn zsh fish-shell starship lsd eza zoxide lazygit
+
+[plasma]
+name = KDE Plasma
+desc = The KDE Plasma desktop (pick it on the login screen, or it starts by itself when XFCE is not installed)
+packages = plasma
+optional = kate ark spectacle gwenview okular
+
+[xfce]
+name = XFCE
+desc = The XFCE desktop: light and fast, with the LightDM login screen, terminal, file manager, sound and the usual small apps
+packages = xfce
+optional = mousepad ristretto xarchiver thunar-archive-plugin thunar-volman tumbler galculator xfce4-screenshooter xfce4-taskmanager xfce4-whiskermenu-plugin xfce4-notifyd xfce4-power-manager
+
+[gnome]
+name = GNOME
+desc = The GNOME desktop with its core applications, sound and its GDM login screen
+packages = timeos-services tshell timeos-chooser sddm gnome gdm xorg-server xorg-server-xwayland xf86-input-libinput dbus elogind polkit mesa-dri pipewire wireplumber alsa-pipewire alsa-utils dejavu-fonts-ttf
+optional = gnome-tweaks gnome-shell-extensions
+
+[cinnamon]
+name = Cinnamon
+desc = The Cinnamon desktop: a classic panel-and-menu layout, from Linux Mint
+packages = timeos-cinnamon
+optional = loupe evince gnome-calculator gnome-system-monitor
+
+[lxqt]
+name = LXQt
+desc = The LXQt desktop: very light, built with Qt
+packages = timeos-lxqt
+optional = lxqt-about lxqt-admin lxqt-sudo

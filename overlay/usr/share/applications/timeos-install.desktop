@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install timeOS
+Comment=Put this timeOS onto a disk or partition
+Exec=timeos-install
+Terminal=false
+Icon=drive-harddisk
+Categories=System;

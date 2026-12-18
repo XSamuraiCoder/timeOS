@@ -1,0 +1,4 @@
+# tpm package sources, read by 'tpm update'.  One per line:   NAME   LOCATION
+# LOCATION is a folder or an http(s) URL holding INDEX and the *.tpm files.  The first source that has a package wins.
+# example of a repository on a web server:
+# web   https://example.org/timeos/repo

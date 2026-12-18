@@ -1,0 +1,414 @@
+#!/bin/bash
+# timeos-install - put the timeOS you are running right now onto a disk, so the computer starts it without the
+# boot media.  What gets installed is this live system as it is: the packages you added are part of it.
+#   1) a whole disk:      erased; gets boot partitions (UEFI and BIOS) and a timeOS partition
+#   2) one partition:     only that partition is formatted; the rest of the disk (Windows ...) stays
+# The boot loader is GRUB: in mode 2 it goes next to the one already on the disk's EFI partition, and its menu
+# gets an entry for Windows when Windows is there.
+# Like any installer it also asks for the user account (name, password, administrator), the computer's name,
+# language, keyboard layout and time zone.  The live media's own user ('timeos', no password) is not carried over:
+# the installed system has the accounts made here, a login screen that asks for the password, and root locked
+# (unless a root password was given).
+# In a desktop session the graphical installer (timeos-install-ui, GTK) asks the questions and shows the progress;
+# it runs this script as  timeos-install --run MODE DEVICE DESKTOP SETTINGS  (no questions; @@ lines report to the
+# window).  SETTINGS is a root-only file of shell assignments (TI_USER=... see ask_settings), deleted once read.
+# Otherwise the terminal is used.  'timeos-install --text' forces the terminal.
+if [ "$1" = --autostart ]; then
+  grep -qw timeos.live /proc/cmdline || exit 0
+  shift
+fi
+RUN=
+SETTINGS=
+if [ "$1" = --run ]; then RUN=1; mode=$2; dev=$3; de=$4; SETTINGS=$5; a=YES; fi
+GUI=
+if [ -z "$RUN" ] && [ "$1" != --text ] && [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && [ -x /usr/bin/timeos-install-ui ] &&
+   python3 -c 'import gi' 2>/dev/null; then GUI=1; fi
+if [ "$(id -u)" != 0 ]; then
+  # the desktop user may use sudo without a password: no question at all then
+  if sudo -n true 2>/dev/null; then
+    exec sudo -n env DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "$0" "$@"
+  fi
+  if [ -n "$GUI" ] && command -v pkexec >/dev/null; then
+    exec pkexec env DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" "$0" "$@"
+  fi
+  exec sudo "$0" "$@"
+fi
+B=$'\e[1m'; R=$'\e[0m'; RED=$'\e[1;31m'; GRN=$'\e[1;32m'
+[ -n "$RUN" ] && { B=; R=; RED=; GRN=; }
+say() { echo "$*"; }
+die() {
+  if [ -n "$RUN" ]; then echo "@@ERROR $*"; else echo "${RED}timeos-install:${R} $*" >&2; fi
+  cleanup; exit 1
+}
+quit() { echo "nothing done."; exit 0; }
+T=/mnt/timeos-target; E=/mnt/timeos-esp
+cleanup() { umount "$T/proc" "$T/dev" "$T/sys" 2>/dev/null; umount "$E" 2>/dev/null; umount "$T" 2>/dev/null; }
+MEDIA=$(cat /run/timeos-media 2>/dev/null); MEDIADIR=$(cat /run/timeos-media-dir 2>/dev/null)
+BOOTSRC=/media/cdrom                                   # kernel, initrd and boot loader of the running image
+[ -f "$BOOTSRC/boot/bzImage" ] && [ -f "$BOOTSRC/boot/initrd.img" ] || die "the boot media is not at $BOOTSRC - start timeOS from its CD/USB/partition first"
+UEFI=; [ -d /sys/firmware/efi ] && UEFI=1
+for c in sfdisk mkfs.ext4 mkfs.vfat lsblk wipefs; do command -v $c >/dev/null || die "$c is missing"; done
+mediadev() { [ -n "$MEDIADIR" ] && awk -v m="$MEDIADIR" '$2==m{print $1}' /proc/mounts || echo "$MEDIA"; }
+MDEV=$(mediadev)
+
+[ -n "$GUI" ] && MDEV="$MDEV" exec /usr/bin/timeos-install-ui
+
+# ---- the settings: account, name, language, keyboard, time zone ----
+TI_FULLNAME= TI_USER= TI_PASSWORD= TI_ROOTPW= TI_HOSTNAME=timeos TI_AUTOLOGIN=no TI_LOCALE=en_US.UTF-8
+TI_XKB_LAYOUT=us TI_XKB_VARIANT= TI_KEYMAP=us TI_TIMEZONE=UTC TI_HWCLOCK=utc
+valid_user() { echo "$1" | grep -qE '^[a-z_][a-z0-9_-]{0,31}$' && ! grep -q "^$1:" /etc/passwd || [ "$1" = timeos ]; }
+valid_host() { echo "$1" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'; }
+# the console keymap that goes with an X keyboard layout (gb -> uk ...); us when there is none
+console_keymap() {   # $1 layout  $2 variant
+  local c f
+  for c in "$1-$2" "$1" "$(case "$1" in gb) echo uk;; ch) echo fr_CH;; *) echo "$1";; esac)"; do
+    [ -n "$c" ] && [ "$c" != "$1-" ] || continue
+    f=$(find /usr/share/kbd/keymaps -name "$c.map.gz" 2>/dev/null | head -n1)
+    [ -n "$f" ] && { echo "$c"; return; }
+  done
+  echo us
+}
+ask_settings() {   # the terminal installer's questions
+  local p1 p2 d
+  echo; echo "${B}Your account${R}"
+  read -r -p "Your name: " TI_FULLNAME
+  d=$(echo "$TI_FULLNAME" | awk '{print tolower($1)}' | tr -cd 'a-z0-9_-'); [ -n "$d" ] || d=user
+  while :; do read -r -p "User name [$d]: " TI_USER; TI_USER=${TI_USER:-$d}
+    valid_user "$TI_USER" && break; echo "  lower-case letters, digits, - and _, starting with a letter; not a system account"; done
+  while :; do read -r -s -p "Password: " p1; echo; read -r -s -p "Password again: " p2; echo
+    [ -n "$p1" ] && [ "$p1" = "$p2" ] && break; echo "  empty, or the two don't match - again"; done
+  TI_PASSWORD=$p1
+  read -r -p "Log in by itself, without asking for the password? [y/N] " d; case "$d" in y|Y|yes) TI_AUTOLOGIN=yes;; esac
+  read -r -p "Also use this password for root (the administrator account)? Otherwise root stays locked and you use sudo. [y/N] " d
+  case "$d" in y|Y|yes) TI_ROOTPW=$TI_PASSWORD;; esac
+  while :; do read -r -p "Computer name [timeos]: " TI_HOSTNAME; TI_HOSTNAME=${TI_HOSTNAME:-timeos}
+    valid_host "$TI_HOSTNAME" && break; echo "  letters, digits and -, up to 63"; done
+  echo; echo "${B}Language, keyboard, time${R}"
+  while :; do read -r -p "Language (locale) [en_US.UTF-8]: " TI_LOCALE; TI_LOCALE=${TI_LOCALE:-en_US.UTF-8}
+    [ "$TI_LOCALE" = C.UTF-8 ] || [ ! -f /usr/share/i18n/SUPPORTED ] || grep -q "^$TI_LOCALE UTF-8" /usr/share/i18n/SUPPORTED && break
+    echo "  not a known UTF-8 locale (e.g. de_DE.UTF-8, fr_FR.UTF-8; list: /usr/share/i18n/SUPPORTED)"; done
+  read -r -p "Keyboard layout (us, gb, de, fr, es, it ...) [us]: " TI_XKB_LAYOUT; TI_XKB_LAYOUT=${TI_XKB_LAYOUT:-us}
+  read -r -p "Keyboard variant (empty for the standard one): " TI_XKB_VARIANT
+  TI_KEYMAP=$(console_keymap "$TI_XKB_LAYOUT" "$TI_XKB_VARIANT")
+  d=$(readlink /etc/localtime 2>/dev/null | sed 's#.*/zoneinfo/##'); d=${d:-UTC}
+  while :; do read -r -p "Time zone (Region/City, e.g. Europe/Berlin) [$d]: " TI_TIMEZONE; TI_TIMEZONE=${TI_TIMEZONE:-$d}
+    [ -f "/usr/share/zoneinfo/$TI_TIMEZONE" ] && break; echo "  unknown (see /usr/share/zoneinfo)"; done
+  d=N; lsblk -no FSTYPE 2>/dev/null | grep -q ntfs && d=Y
+  read -r -p "Is Windows on this computer too (its clock runs in local time)? [$d] " p1; p1=${p1:-$d}
+  case "$p1" in y|Y|yes) TI_HWCLOCK=localtime;; esac
+}
+if [ -n "$RUN" ]; then
+  # the window's answers: shell assignments in a root-only file (the password never shows up in 'ps')
+  [ -n "$SETTINGS" ] && [ -f "$SETTINGS" ] || die "no settings file"
+  [ "$(stat -c %u%a "$SETTINGS")" = 0600 ] || die "the settings file $SETTINGS must belong to root, mode 600"
+  # shellcheck disable=SC1090
+  . "$SETTINGS"; rm -f "$SETTINGS"
+fi
+# every answer ends up in commands and files of the new system: only what is valid gets through
+validate_settings() {
+  valid_user "$TI_USER" || die "invalid user name '$TI_USER'"
+  [ -n "$TI_PASSWORD" ] || die "no password given"
+  valid_host "$TI_HOSTNAME" || die "invalid computer name '$TI_HOSTNAME'"
+  echo "$TI_LOCALE" | grep -qE '^[A-Za-z0-9_.@-]+$' || die "invalid locale '$TI_LOCALE'"
+  echo "$TI_XKB_LAYOUT$TI_XKB_VARIANT$TI_KEYMAP" | grep -qE '^[A-Za-z0-9_-]*$' || die "invalid keyboard layout"
+  { echo "$TI_TIMEZONE" | grep -qE '^[A-Za-z0-9_+/-]+$' && [ "${TI_TIMEZONE#*..}" = "$TI_TIMEZONE" ]; } || die "invalid time zone '$TI_TIMEZONE'"
+  case "$TI_HWCLOCK" in utc|localtime) ;; *) die "invalid hardware clock setting";; esac
+  case "$TI_AUTOLOGIN" in yes|no) ;; *) die "invalid auto-login setting";; esac
+  TI_FULLNAME=$(printf '%s' "$TI_FULLNAME" | tr -d ':\000-\037')     # (passwd's separator, control characters)
+  [ -n "$TI_KEYMAP" ] || TI_KEYMAP=$(console_keymap "$TI_XKB_LAYOUT" "$TI_XKB_VARIANT")
+}
+[ -n "$RUN" ] && validate_settings
+if [ -n "$RUN" ]; then
+  case "$mode" in 1|2) ;; *) die "unknown install type '$mode'";; esac
+else
+  echo "${B}timeOS installer${R}"
+  echo "Disks and partitions (the boot media is ${MDEV:-unknown}):"
+  lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MODEL | grep -v '^loop'
+  echo
+  echo "  1) use a whole disk      - ${RED}everything on that disk is erased${R}"
+  echo "  2) use one partition     - only that partition is formatted, the rest of the disk stays"
+  read -r -p "Choose 1 or 2 (anything else quits): " mode
+  case "$mode" in 1|2) ;; *) quit;; esac
+  read -r -p "Which one? (for example $([ "$mode" = 1 ] && echo sda || echo sda3)): " dev
+fi
+dev=/dev/${dev#/dev/}
+[ -b "$dev" ] || die "$dev is not a disk or partition"
+type=$(lsblk -dn -o TYPE "$dev")
+[ "$mode" = 1 ] && [ "$type" != disk ] && die "$dev is not a whole disk"
+[ "$mode" = 2 ] && [ "$type" != part ] && die "$dev is not a partition"
+case "$MDEV" in "$dev"|"$dev"[0-9]*|"$dev"p[0-9]*) die "$dev holds the boot media you are running from";; esac
+[ "$dev" = "$MDEV" ] && die "$dev is the boot media"
+# release DEV: what the desktop opened on it (udisks: /run/media/USER/...) is unmounted, its swap switched off.
+# What the running timeOS itself uses (boot media, kept changes, the system image) stops the install instead.
+release() {   # (release DEV check: only refuse what the running system uses; nothing is touched yet)
+  local d m
+  for d in $(lsblk -lnpo NAME "$1" 2>/dev/null); do
+    [ "$2" = check ] || { grep -q "^$d " /proc/swaps 2>/dev/null && swapoff "$d" 2>/dev/null; }
+    while read -r m; do
+      [ -n "$m" ] || continue
+      case "$m" in
+        /|/boot|/run/media|/run/persist*|/run/isohost*|/run/lower*|/run/rw*|/media/cdrom*)
+          die "$d is used by the running timeOS (mounted at $m)";;
+      esac
+      [ "$2" = check ] && continue
+      say "closing $d (open at $m) ..."
+      umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || die "$d is open at $m and could not be closed"
+    done <<< "$(while read -r src mp _; do [ "$src" = "$d" ] && printf '%b\n' "$mp"; done < /proc/mounts)"   # %b: \040 -> space
+  done
+  return 0
+}
+release "$dev" check
+if [ -z "$RUN" ]; then
+  echo
+  lsblk -o NAME,SIZE,FSTYPE,LABEL "$dev"
+  if [ "$mode" = 1 ]; then
+    echo "${RED}Everything on $dev will be erased.${R}"
+  else
+    echo "${RED}Only $dev will be formatted; other partitions and files will be kept.${R}"
+  fi
+  read -r -p "Type YES to continue: " a
+  [ "$a" = YES ] || quit
+  echo
+  echo
+  echo "Which desktop should the installed system start?"
+  echo "  1) KDE Plasma   - the desktop of this image"
+  echo "  2) none         - text mode only; Plasma stays installed but off (start it later: desktop)"
+  read -r -p "Choose 1 or 2 [1]: " de
+  ask_settings
+  validate_settings
+  echo
+  echo "${B}Summary${R}: $TI_FULLNAME ($TI_USER$([ "$TI_AUTOLOGIN" = yes ] && echo ", logged in by itself")), computer '$TI_HOSTNAME',"
+  echo "  $TI_LOCALE, keyboard $TI_XKB_LAYOUT${TI_XKB_VARIANT:+ ($TI_XKB_VARIANT)}, $TI_TIMEZONE, clock in $TI_HWCLOCK, on $dev"
+  read -r -p "Install now? Type YES: " a; [ "$a" = YES ] || quit
+fi
+case "$de" in 2|text) DE=text;; *) DE=plasma;; esac
+release "$dev"
+if ! command -v grub-install >/dev/null; then
+  say "installing the boot loader package (GRUB) ..."
+  tpm install -y -q grub grub-x86_64-efi efibootmgr >/dev/null 2>&1
+  command -v grub-install >/dev/null || die "GRUB is not installed and not in a reachable repository (tpm install grub grub-x86_64-efi)"
+fi
+
+# a run that was stopped half-way can leave its mounts (the new system, its /proc /dev /sys, the EFI partition)
+# behind - they hold the disk, and partitioning then fails with "device busy"
+for m in $(awk '$2 ~ "^(/mnt/timeos-target|/mnt/timeos-esp)" {print $2}' /proc/mounts | sort -r); do
+  umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null
+done
+mkdir -p "$T" "$E"
+ESP=
+if [ "$mode" = 1 ]; then
+  say "partitioning $dev ..."
+  wipefs -aq "$dev"
+  # 1: where GRUB lives on a BIOS computer   2: EFI system partition   3: timeOS
+  printf 'label: gpt\nsize=1M, type=21686148-6449-6E6F-744E-656564454649, name=bios-boot\nsize=512M, type=U, name=timeos-efi\ntype=L, name=timeos\n' | sfdisk -q --wipe always "$dev" || die "partitioning failed (is something on $dev still in use?)"
+  blockdev --rereadpt "$dev" 2>/dev/null; partprobe "$dev" 2>/dev/null
+  udevadm settle 2>/dev/null; sleep 1
+  release "$dev"            # the desktop may have opened the new partitions as they appeared
+  # shellcheck disable=SC2207
+  parts=($(lsblk -ln -o NAME "$dev" | sed 1d))
+  [ ${#parts[@]} -ge 3 ] || die "the new partitions did not show up"
+  ESP=/dev/${parts[1]}; ROOT=/dev/${parts[2]}
+  mkfs.vfat -F 32 -n TIMEOSBOOT "$ESP" >/dev/null || die "formatting $ESP failed"
+else
+  ROOT=$dev
+  # the disk's EFI system partition (Windows has its boot loader there too - nothing of it is touched)
+  disk=/dev/$(lsblk -dn -o PKNAME "$ROOT")
+  esp=$(lsblk -ln -o NAME,PARTTYPE "$disk" | awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
+  [ -n "$esp" ] && ESP=/dev/$esp
+fi
+release "$ROOT"
+say "formatting $ROOT ..."
+mkfs.ext4 -q -F -L TIMEOS-ROOT "$ROOT" || die "formatting $ROOT failed"
+mount -t ext4 "$ROOT" "$T" || die "cannot mount $ROOT"
+
+say "copying the system (temporary files are skipped) ..."
+if [ -n "$RUN" ] && command -v rsync >/dev/null 2>&1; then
+  # the window shows a percentage: rsync's overall progress, one @@PCT line per change
+  rsync -aHAXx --numeric-ids --delete --no-inc-recursive --info=progress2 \
+    --exclude='/tmp/***' --exclude='/var/cache/tpm/***' \
+    --exclude='/mnt/timeos-target/***' --exclude='/mnt/timeos-esp/***' \
+    / "$T/" | tr '\r' '\n' | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { p = $i + 0
+        if (p != last) { print "@@PCT " p; fflush(); last = p } } }'
+  [ "${PIPESTATUS[0]}" = 0 ] || die "copying failed (is $ROOT big enough?)"
+elif command -v rsync >/dev/null 2>&1; then
+  rsync -aHAXx --numeric-ids --delete \
+    --exclude='/tmp/***' --exclude='/var/cache/tpm/***' \
+    --exclude='/mnt/timeos-target/***' --exclude='/mnt/timeos-esp/***' \
+    / "$T/" || die "copying failed (is $ROOT big enough?)"
+else
+  cp -ax / "$T/" || die "copying failed (is $ROOT big enough?)"
+  rm -rf "$T"/tmp/* "$T"/var/cache/tpm 2>/dev/null
+fi
+rm -rf "$T/mnt/timeos-target" "$T/mnt/timeos-esp" 2>/dev/null
+mkdir -p "$T"/{proc,sys,dev,run,mnt,media/cdrom,tmp}; chmod 1777 "$T/tmp"
+# kernel modules: the live system reads them from the boot media through a link - the disk gets its own copy
+KVER=$(uname -r)
+if [ -L "$T/usr/lib/modules/$KVER" ] || [ ! -d "$T/usr/lib/modules/$KVER" ]; then
+  rm -f "$T/usr/lib/modules/$KVER"; mkdir -p "$T/usr/lib/modules"
+  if [ -d "$BOOTSRC/modules/$KVER" ]; then cp -r "$BOOTSRC/modules/$KVER" "$T/usr/lib/modules/" || die "copying the kernel modules failed"
+  else say "${RED}note:${R} no kernel modules for $KVER on the boot media - the installed system has only built-in drivers"; fi
+fi
+
+# ---- the new system's settings: everything below changes only the copy on $ROOT ----
+# Its log is the new system's /var/log/timeos-install.log.
+LOG=$T/var/log/timeos-install.log; mkdir -p "$T/var/log"; : > "$LOG"; chmod 600 "$LOG"
+inchroot() {   # run a command inside the new system
+  mountpoint -q "$T/proc" || { mount --bind /proc "$T/proc"; mount --bind /dev "$T/dev"; mount --bind /sys "$T/sys"; }
+  echo "### $*" >> "$LOG"
+  chroot "$T" /usr/bin/env -i PATH=/usr/bin:/usr/sbin:/bin:/sbin HOME=/root /bin/sh -c "$*" >> "$LOG" 2>&1
+}
+say "setting up your account ..."
+# the live user goes (with its home folder); its ordinary files - not its settings - move to the new account
+LIVEHOME=$T/home/timeos; KEEP=$T/root/.timeos-livefiles   # (same disk: big downloads are moved, not copied)
+rm -rf "$KEEP"; mkdir -p "$KEEP"
+if [ -d "$LIVEHOME" ]; then
+  for f in "$LIVEHOME"/*; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in hello.txt) continue;; esac
+    mv "$f" "$KEEP/" 2>/dev/null
+  done
+  rm -f "$KEEP/Desktop/timeos-install.desktop" "$KEEP/Desktop/timeos-recover.desktop"; rmdir "$KEEP/Desktop" 2>/dev/null
+fi
+inchroot "userdel -r timeos" ; rm -rf "$LIVEHOME"
+groups=; for g in wheel audio video input storage network optical lp kvm plugdev users bluetooth; do
+  grep -q "^$g:" "$T/etc/group" && groups="$groups${groups:+,}$g"
+done
+inchroot "useradd -m -s /bin/bash -G '$groups' '$TI_USER'" || die "creating the user $TI_USER failed (see /var/log/timeos-install.log)"
+# (the full name goes through a file: it may hold any character)
+printf '%s' "$TI_FULLNAME" > "$T/root/.fullname"; inchroot "usermod -c \"\$(cat /root/.fullname)\" '$TI_USER'"; rm -f "$T/root/.fullname"
+printf '%s:%s\n' "$TI_USER" "$TI_PASSWORD" | chroot "$T" chpasswd || die "setting the password failed"
+if [ -n "$TI_ROOTPW" ]; then printf 'root:%s\n' "$TI_ROOTPW" | chroot "$T" chpasswd || die "setting the root password failed"
+else inchroot "usermod -p '!' root"; fi                       # locked: sudo is the way to root
+TI_PASSWORD=; TI_ROOTPW=
+if [ "$(ls -A "$KEEP")" ]; then
+  # (hard links: no second copy of big files)
+  cp -al "$KEEP/." "$T/home/$TI_USER/" && rm -rf "$KEEP" && inchroot "chown -R '$TI_USER:$TI_USER' '/home/$TI_USER'"
+  say "your files from the live session are in /home/$TI_USER"
+fi
+rm -rf "$KEEP"
+mkdir -p "$T/etc/sudoers.d"
+echo '%wheel ALL=(ALL:ALL) ALL' > "$T/etc/sudoers.d/timeos"; chmod 440 "$T/etc/sudoers.d/timeos"   # with the password
+if [ "$TI_AUTOLOGIN" = yes ]; then echo "$TI_USER" > "$T/etc/timeos-autologin"; else : > "$T/etc/timeos-autologin"; fi
+
+say "setting the computer name, language, keyboard and time zone ..."
+echo "$TI_HOSTNAME" > "$T/etc/hostname"
+sed -i -e '/^127\.0\.1\.1[[:space:]]/d' -e "s/\\btimeos\\b/$TI_HOSTNAME/g" "$T/etc/hosts" 2>/dev/null
+printf '127.0.1.1\t%s\n' "$TI_HOSTNAME" >> "$T/etc/hosts"
+# the file systems: this partition as /, the EFI partition (when there is one), /tmp in RAM
+{
+  echo "# <file system>  <dir>  <type>  <options>  <dump>  <pass>   (written by timeos-install)"
+  echo "UUID=$(blkid -o value -s UUID "$ROOT")  /  ext4  defaults,noatime  0 1"
+  [ -n "$ESP" ] && echo "UUID=$(blkid -o value -s UUID "$ESP")  /boot/efi  vfat  defaults,noatime,umask=0077,nofail  0 0"
+  echo "tmpfs  /tmp  tmpfs  defaults,nosuid,nodev  0 0"
+} > "$T/etc/fstab"
+[ -n "$ESP" ] && mkdir -p "$T/boot/efi"
+# language: the locale must be generated (glibc-locales has the sources); C.UTF-8 is always there
+echo "LANG=$TI_LOCALE" > "$T/etc/locale.conf"
+if [ "$TI_LOCALE" != C.UTF-8 ]; then
+  if [ -d "$T/usr/share/i18n/locales" ]; then
+    [ -f "$T/etc/default/libc-locales" ] && sed -i "s/^#[[:space:]]*\($TI_LOCALE UTF-8\)/\1/" "$T/etc/default/libc-locales"
+    inchroot "localedef -c -i '${TI_LOCALE%%.*}' -f UTF-8 -A /usr/share/locale/locale.alias '$TI_LOCALE'" ||
+      say "${RED}note:${R} the locale $TI_LOCALE could not be generated - the system uses C.UTF-8"
+  else
+    say "${RED}note:${R} no locale sources (glibc-locales) - $TI_LOCALE is used once they are installed (tpm install glibc-locales)"
+  fi
+fi
+# keyboard: the console (rc.conf KEYMAP), X11 and the login screen (xorg.conf.d), Plasma (kxkbrc)
+mkdir -p "$T/etc/X11/xorg.conf.d" "$T/etc/xdg"
+printf 'Section "InputClass"\n    Identifier "system-keyboard"\n    MatchIsKeyboard "on"\n    Option "XkbLayout" "%s"\n    Option "XkbVariant" "%s"\nEndSection\n' \
+  "$TI_XKB_LAYOUT" "$TI_XKB_VARIANT" > "$T/etc/X11/xorg.conf.d/00-keyboard.conf"
+printf '[Layout]\nLayoutList=%s\nVariantList=%s\nUse=true\n' "$TI_XKB_LAYOUT" "$TI_XKB_VARIANT" > "$T/etc/xdg/kxkbrc"
+# time zone and hardware clock (Windows keeps it in local time)
+if [ -f "$T/usr/share/zoneinfo/$TI_TIMEZONE" ]; then ln -sfn "/usr/share/zoneinfo/$TI_TIMEZONE" "$T/etc/localtime"
+else say "${RED}note:${R} unknown time zone $TI_TIMEZONE - UTC is used"; TI_TIMEZONE=UTC; ln -sfn /usr/share/zoneinfo/UTC "$T/etc/localtime"; fi
+touch "$T/etc/rc.conf"
+setrc() { sed -i "/^#\?[[:space:]]*$1=/d" "$T/etc/rc.conf"; echo "$1=\"$2\"" >> "$T/etc/rc.conf"; }
+setrc KEYMAP "$TI_KEYMAP"; setrc TIMEZONE "$TI_TIMEZONE"; setrc HARDWARECLOCK "$TI_HWCLOCK"
+
+# what must be unique to this computer, not copied from the live media: D-Bus machine id, SSH host keys (made
+# again when sshd starts), the live session's file history
+rm -f "$T/etc/machine-id" "$T/var/lib/dbus/machine-id" "$T"/etc/ssh/ssh_host_*_key* "$T/var/lib/timemachine.state"
+inchroot "dbus-uuidgen --ensure=/etc/machine-id && mkdir -p /var/lib/dbus && ln -sf /etc/machine-id /var/lib/dbus/machine-id"
+# the live media's login settings: timeos-services writes the installed ones at the first boot
+rm -f "$T/etc/sddm.conf.d/timeos.conf" "$T/etc/lightdm/lightdm.conf.d/50-timeos.conf"
+umount "$T/proc" "$T/dev" "$T/sys" 2>/dev/null
+
+# the desktop: Plasma is part of the system - text mode keeps it installed but switched off
+if [ "$DE" = text ]; then echo text > "$T/etc/timeos-session"; else rm -f "$T/etc/timeos-session"; fi
+[ "$DE" = plasma ] && [ ! -e "$T/usr/bin/sddm" ] && say "${RED}note:${R} this image has no SDDM/Plasma - the system starts in text mode (tpm install plasma)"
+
+# the installer has done its job: the installed system doesn't offer to install itself again
+rm -f "$T/usr/bin/timeos-install" "$T/usr/bin/timeos-install-ui" "$T/usr/share/applications/timeos-install.desktop" \
+      "$T/etc/xdg/autostart/timeos-install.desktop" "$T"/home/*/Desktop/timeos-install.desktop \
+      "$T/root/Desktop/timeos-install.desktop" 2>/dev/null
+# the live media's "no password" rule must never reach an installed system
+rm -f "$T/etc/polkit-1/rules.d/49-timeos-live.rules"
+# ... and tpm on the installed system must not list it (or the live layer) as installed
+rm -f "$T"/var/lib/tpm/installed/timeos-install.*
+[ -f "$T/var/lib/tpm/world" ] && sed -i '/^timeos-install$/d' "$T/var/lib/tpm/world"
+echo "installed $(date -u +%Y-%m-%dT%H:%MZ) from $(cat /etc/myos-build 2>/dev/null)" > "$T/etc/timeos-installed"
+
+# ---- the boot loader: GRUB, with this image's kernel and initrd in /boot of the new system ----
+cp "$BOOTSRC/boot/bzImage" "$BOOTSRC/boot/initrd.img" "$T/boot/" || die "copying kernel and initrd failed"
+cp "$T/boot/initrd.img" "$T/boot/initrd.base.img" || die "copying the initrd failed"   # timeos-mkinitrd rebuilds from it
+say "installing the boot loader ..."
+mkdir -p "$T/boot/grub"
+{
+  printf 'insmod all_video\nset gfxpayload=keep\nset timeout=3\nset default=0\nsearch --no-floppy --label TIMEOS-ROOT --set=root\n\n'
+  for e in "timeOS| quiet splash" "timeOS (safe graphics)| nomodeset" "timeOS (text mode)| timeos.text"; do
+    printf 'menuentry "%s" {\n    linux /boot/bzImage console=tty0 loglevel=4 rdinit=/init%s\n    initrd /boot/initrd.img\n}\n' "${e%%|*}" "${e#*|}"
+  done
+} > "$T/boot/grub/grub.cfg"
+# timeRecover comes with every installed system: its own copy of the live image and the repair tool in /timerecover.
+# It loads into memory when started, so it can repair this very disk - and it needs nothing of the installed system
+# to work, so it still starts when that one locks everyone out.
+RSRC=
+for d in "${MEDIADIR:-$BOOTSRC}" "$BOOTSRC" /run/media; do [ -f "$d/system.sfs" ] && [ -f "$d/recover.sfs" ] && { RSRC=$d; break; }; done
+if [ -n "$RSRC" ]; then
+  say "adding timeRecover ..."
+  mkdir -p "$T/timerecover" && cp "$RSRC/system.sfs" "$RSRC/recover.sfs" "$BOOTSRC/boot/bzImage" "$BOOTSRC/boot/initrd.img" "$T/timerecover/" &&
+    printf 'menuentry "timeRecover" {\n    linux /timerecover/bzImage console=tty0 loglevel=4 rdinit=/init timeos.live timeos.flavor=recover timeos.dir=timerecover quiet splash\n    initrd /timerecover/initrd.img\n}\n' >> "$T/boot/grub/grub.cfg" ||
+    { say "${RED}note:${R} timeRecover could not be added (not enough space?)"; rm -rf "$T/timerecover"; }
+else say "${RED}note:${R} this boot media has no recover.sfs - timeRecover is not added"; fi
+HOW=
+if [ -n "$ESP" ]; then
+  mount "$ESP" "$E" || die "cannot mount the EFI partition $ESP"
+  if [ -f "$E/EFI/Microsoft/Boot/bootmgfw.efi" ]; then
+    printf 'menuentry "Windows" {\n    search --no-floppy --fs-uuid --set=root %s\n    chainloader /EFI/Microsoft/Boot/bootmgfw.efi\n}\n' "$(blkid -o value -s UUID "$ESP")" >> "$T/boot/grub/grub.cfg"
+    say "found Windows on $ESP: it gets an entry in the boot menu"
+  fi
+  [ -n "$UEFI" ] && { mountpoint -q /sys/firmware/efi/efivars || mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null; }
+  if [ "$mode" = 1 ]; then
+    # the disk is ours: the standard fall-back name, so any UEFI starts it without being told
+    grub-install --target=x86_64-efi --efi-directory="$E" --boot-directory="$T/boot" --removable --no-nvram >/dev/null 2>&1 || die "installing GRUB (UEFI) failed"
+    grub-install --target=i386-pc --boot-directory="$T/boot" "$dev" >/dev/null 2>&1 || echo "${RED}note:${R} GRUB for BIOS computers could not be installed - this disk starts on UEFI computers only"
+    HOW="Take the boot media out and restart: the computer starts timeOS from $dev."
+  else
+    # next to the other system's loader, under its own name, and registered with the firmware
+    if grub-install --target=x86_64-efi --efi-directory="$E" --boot-directory="$T/boot" --bootloader-id=timeOS >/dev/null 2>&1; then
+      HOW="Restart: 'timeOS' is now a boot entry of this computer (if Windows still starts, pick timeOS in the boot menu or the UEFI setup)."
+    elif grub-install --target=x86_64-efi --efi-directory="$E" --boot-directory="$T/boot" --bootloader-id=timeOS --no-nvram >/dev/null 2>&1; then
+      HOW="GRUB is on $ESP as EFI/timeOS/grubx64.efi, but could not be registered: choose that file in the UEFI setup ('boot from file' / add boot option)."
+    else die "installing GRUB failed"; fi
+  fi
+elif [ -n "$MEDIADIR" ] && mount -o remount,rw "$MEDIADIR" 2>/dev/null; then
+  # no EFI partition on that disk, but timeOS was started from a partition that boots already: its menu gets the
+  # installed system as first entries (the kernel and initrd there are the same)
+  { printf 'insmod all_video\nset gfxpayload=keep\nset timeout=3\nset default=0\n\n'
+    for e in "timeOS (installed)| quiet splash" "timeOS (installed, safe graphics)| nomodeset" "timeOS (installed, text mode)| timeos.text"; do
+      printf 'menuentry "%s" {\n    linux /boot/bzImage console=tty0 loglevel=4 rdinit=/init%s\n    initrd /boot/initrd.img\n}\n' "${e%%|*}" "${e#*|}"
+    done
+    printf 'menuentry "timeOS live" {\n    linux /boot/bzImage console=tty0 loglevel=4 rdinit=/init timeos.live timeos.desktop timeos.flavor=live\n    initrd /boot/initrd.img\n}\n'
+  } > "$MEDIADIR/boot/grub/menu-override.cfg"
+  sync; mount -o remount,ro "$MEDIADIR" 2>/dev/null
+  HOW="Restart and start from the same partition as now ($MDEV): its menu now starts the installed timeOS first."
+else
+  die "the system is copied to $ROOT, but its disk has no EFI system partition to put GRUB on - use mode 1, or start timeOS from a partition"
+fi
+say "finishing ..."
+sync; cleanup
+if [ -n "$RUN" ]; then echo "@@DONE $ROOT|$HOW"; exit 0; fi
+echo
+echo "${GRN}timeOS is installed on $ROOT.${R}"
+echo "$HOW"
+exit 0

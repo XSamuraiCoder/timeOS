@@ -1,0 +1,15 @@
+#!/bin/sh
+# timeos-audio - sound for the desktop session (called by myos-session; safe to run again).
+# A fresh ALSA mixer starts silent: turn the outputs up.  Then PipeWire with its session manager and its
+# PulseAudio side, which is what Firefox, mpv and the panel's volume control talk to.
+[ -n "$XDG_RUNTIME_DIR" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u)
+mkdir -p "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
+if command -v amixer >/dev/null 2>&1; then
+  for c in Master Speaker Headphone PCM; do amixer -q sset "$c" 85% unmute 2>/dev/null; done
+fi
+command -v pipewire >/dev/null 2>&1 || exit 0
+pidof pipewire >/dev/null 2>&1 || pipewire >/tmp/pipewire.log 2>&1 &
+sleep 1
+if command -v wireplumber >/dev/null 2>&1; then pidof wireplumber >/dev/null 2>&1 || wireplumber >/tmp/wireplumber.log 2>&1 & fi
+if command -v pipewire-pulse >/dev/null 2>&1; then pidof pipewire-pulse >/dev/null 2>&1 || pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 & fi
+exit 0

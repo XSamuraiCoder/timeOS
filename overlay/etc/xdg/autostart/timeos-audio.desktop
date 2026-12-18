@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=timeOS sound
+Comment=Unmute the sound card and start PipeWire for this session
+Exec=timeos-audio
+TryExec=timeos-audio
+NoDisplay=true
+X-KDE-autostart-phase=1

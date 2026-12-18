@@ -1,0 +1,3 @@
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export TERM=${TERM:-linux}
+for f in /etc/profile.d/*.sh; do [ -r "$f" ] && . "$f"; done

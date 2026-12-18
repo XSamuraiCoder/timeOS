@@ -1,0 +1,908 @@
+#!/bin/bash
+# tpm - the timeOS package manager ("Time Machine Package": nothing is permanent - every transaction can be undone).
+# Works like apt (update / upgrade / install / remove / autoremove / search / show / list), shows its plans like dnf
+# (a transaction table, "Is this ok [y/N]"), and draws its own timeline bar while it works.
+#
+# A package NAME-VERSION.tpm is a tar.gz with:
+#   PKGINFO   name= version= desc= depends="a b>=1 so:libx.so.1" provides="so:liby.so.2=2" triggers="/dir ..."
+#             install_if="a b"  (comes along by itself once everything named is installed)
+#   files/    the tree to unpack onto /
+#   scripts/  optional pre-install, post-install, trigger
+# The repository's packages are Void Linux (glibc) packages converted at build time; the base system is Void's too.
+# Repository: a folder or http(s) URL with *.tpm and INDEX (name TAB version TAB depends TAB provides TAB desc
+#             TAB install_if).  Repositories are listed in /etc/tpm/sources.list;  'tpm update' reads them.
+DB=/var/lib/tpm
+SOURCES=${TPM_SOURCES:-/etc/tpm/sources.list}   # (TPM_SOURCES: the image build points tpm at its local repository)
+LISTS=$DB/lists
+CACHE=/var/cache/tpm/archives
+YES=; QUIET=; FORCE=
+
+# ---------------- looks ----------------
+if [ -t 1 ] && [ -z "$NO_COLOR" ]; then
+  B=$'\e[1m'; R=$'\e[0m'; GRN=$'\e[1;32m'; YEL=$'\e[1;33m'; BLU=$'\e[1;34m'; CYN=$'\e[36m'; RED=$'\e[1;31m'
+else
+  B=; R=; GRN=; YEL=; BLU=; CYN=; RED=
+fi
+die()  { echo "${RED}error:${R} $*" >&2; exit 1; }
+warn() { echo "${YEL}warning:${R} $*" >&2; }
+say()  { [ -n "$QUIET" ] || echo "$@"; }
+hdr()  { say "${BLU}::${R} ${B}$*${R}"; }                                 # pacman's ":: Doing things..."
+rule() { say "================================================================================"; }
+field() { sed -n "s/^$2=//p" "$1" | head -n1 | sed 's/^"\(.*\)"$/\1/'; }
+hsize() { local b=${1:-0}; if [ "$b" -lt 1048576 ]; then echo "$(( (b + 1023) / 1024 )) k"; else echo "$(( b / 1048576 )).$(( b * 10 / 1048576 % 10 )) M"; fi; }
+
+# the clock bar:  ────────(→)··········  45%  - a clock travels along the timeline, its hand turning with every
+# step (↑ → ↓ ←); it shows (√) on arrival.  Plain [=====>....] when the output has no colour: a pipe, a log, NO_COLOR
+candy() {   # $1 = done, $2 = total, $3 = width
+  local d=$1 t=$2 w=${3:-24} e k s=""
+  [ "$t" -gt 0 ] || t=1
+  e=$(( d * w / t ))
+  if [ -z "$GRN" ]; then
+    for ((k = 0; k < e; k++)); do s+="="; done
+    [ "$e" -lt "$w" ] && s+=">"
+    for ((k = e + 1; k < w; k++)); do s+="."; done
+    printf '[%s] %3d%%' "$s" $(( d * 100 / t )); return
+  fi
+  local hands=(↑ → ↓ ←) hand
+  e=$(( d * (w - 3) / t ))
+  for ((k = 0; k < e; k++)); do s+="─"; done
+  if [ "$d" -ge "$t" ]; then hand="√"; else hand=${hands[d % 4]}; fi
+  s="${GRN}${s}${R}${CYN}(${B}${hand}${R}${CYN})${R}"
+  for ((k = e; k < w - 3; k++)); do s+="·"; done
+  printf '%s %3d%%' "$s" $(( d * 100 / t ))
+}
+# one line per package; its meter fills while that package is worked on (pacman style).  The line is redrawn in
+# place (carriage return, then clear to the end), so it must fit the terminal: a wrapped line would make every redraw a new line.
+TTY=; [ -t 1 ] && TTY=1
+COLS=$(stty size 2>/dev/null < /dev/tty | cut -d' ' -f2); [ "${COLS:-0}" -ge 30 ] 2>/dev/null || COLS=${COLUMNS:-80}
+meter() {   # i n verb name percent
+  [ -n "$QUIET" ] && return
+  [ -n "$TTY" ] || [ "$5" = 100 ] || return 0           # a log/pipe gets only the finished line
+  local wn=${#2} bw=22 nw
+  [ "$COLS" -lt 72 ] && bw=12
+  nw=$(( COLS - 1 - (2 * wn + 4) - 12 - (bw + 6) ))      # what is left for the name
+  [ "$nw" -lt 8 ] && nw=8
+  [ -n "$TTY" ] && printf '\r'                           # (a log gets clean lines that start with "(i/n)")
+  printf "(%${wn}d/%d) %-11s %-${nw}.${nw}s " "$1" "$2" "$3" "$4"
+  candy "$5" 100 "$bw"
+  [ -n "$TTY" ] && printf '\e[K'
+}
+step() {    # (i/n) verb name - the package is done: its meter full, then the next line
+  [ -n "$QUIET" ] && return
+  meter "$1" "$2" "$3" "$4" 100; echo
+}
+M_I=1; M_N=1; M_V=installing     # the line install_one draws its meter on (set by run_transaction)
+
+# ---------------- repositories ----------------
+# (/media/cdrom/repo is gone for good - the boot media carries no packages; a kept sources.list may still name it)
+sources() { [ -f "$SOURCES" ] && grep -vE '^\s*(#|$)' "$SOURCES" |
+  if [ -n "$TPM_SOURCES" ]; then cat; else awk '{ l = $2; sub(/\/$/, "", l) } l != "/media/cdrom/repo"'; fi; }
+
+cmd_update() {
+  local i=0 name loc ok=0
+  mkdir -p "$LISTS"
+  while read -r name loc; do
+    [ -n "$name" ] && [ -n "$loc" ] || continue
+    i=$((i + 1))
+    case "$loc" in
+      http://*|https://*)
+        wget -q -O "$LISTS/$name.GROUPS" "$loc/GROUPS" 2>/dev/null || rm -f "$LISTS/$name.GROUPS"
+        if wget -q -O "$LISTS/$name.INDEX.new" "$loc/INDEX" 2>/dev/null; then
+          mv "$LISTS/$name.INDEX.new" "$LISTS/$name.INDEX"; say "${GRN}Get:$i${R} $loc  ($(wc -l < "$LISTS/$name.INDEX") packages)"; ok=1
+        else rm -f "$LISTS/$name.INDEX.new"; say "${YEL}Err:$i${R} $loc  (not reachable)"; fi ;;
+      *)
+        if [ -f "$loc/INDEX" ]; then
+          if [ -f "$loc/GROUPS" ]; then cp "$loc/GROUPS" "$LISTS/$name.GROUPS"; else rm -f "$LISTS/$name.GROUPS"; fi
+          if cmp -s "$loc/INDEX" "$LISTS/$name.INDEX"; then say "${CYN}Hit:$i${R} $loc"
+          else cp "$loc/INDEX" "$LISTS/$name.INDEX"; say "${GRN}Get:$i${R} $loc  ($(wc -l < "$LISTS/$name.INDEX") packages)"; fi
+          ok=1
+        else say "${YEL}Ign:$i${R} $loc  (not there - is the timeOS CD in the drive?)"; fi ;;
+    esac
+    echo "$name $loc" >> "$LISTS/.sources.new"
+  done <<< "$(sources)"
+  mv -f "$LISTS/.sources.new" "$LISTS/.sources" 2>/dev/null
+  [ -z "$TPM_SOURCES" ] && rm -f "$LISTS"/cd.INDEX "$LISTS"/cd.GROUPS 2>/dev/null
+  [ $i -gt 0 ] || die "no repositories - add one to $SOURCES   (NAME  URL-or-folder)"
+  [ $ok = 1 ] || die "no repository could be read"
+  say "Reading package lists... Done"
+  load_index; load_installed
+  local up; up=$(upgradable | wc -l)
+  if [ "$up" -gt 0 ]; then say "${B}$up package$([ "$up" = 1 ] || echo s) can be upgraded.${R} Run 'tpm list --upgradable' to see them."
+  else say "All packages are up to date."; fi
+}
+
+declare -A VER DEP DESC PROV IPROV LOCAL IIF FROM LOC
+load_index() {
+  local n v d p s i t name loc
+  [ -f "$LISTS/.sources" ] || ( QUIET=1 cmd_update ) >/dev/null 2>&1 || true   # first use: read the sources
+  while read -r name loc; do
+    [ -f "$LISTS/$name.INDEX" ] || continue
+    [ -z "$TPM_SOURCES" ] && [ "${loc%/}" = /media/cdrom/repo ] && continue   # the boot media holds no repository
+    LOC[$name]=$loc
+    # read splits on \x1f, not tab: bash merges runs of tabs, which shifts every column after an empty one
+    while IFS=$'\x1f' read -r n v d p s i; do
+      [ -n "$n" ] && [ -z "${VER[$n]}" ] || continue          # first repository in sources.list wins
+      VER[$n]=$v; DEP[$n]=$d; DESC[$n]=$s; FROM[$n]=$name; [ -n "${i// /}" ] && IIF[$n]=$i
+      for t in $p; do t=${t%%=*}; [ -n "$t" ] && [ -z "${PROV[$t]}" ] && PROV[$t]=$n; done
+    done <<< "$(tr '\t' '\037' < "$LISTS/$name.INDEX")"
+  done < "$LISTS/.sources" 2>/dev/null
+  [ ${#VER[@]} -gt 0 ] || [ -n "$TPM_LOCAL_ONLY" ] ||
+    die "no package lists - run: tpm update   (needs internet; repositories: $SOURCES)"
+}
+load_installed() {
+  local t n
+  while read -r t n; do [ -n "$t" ] && IPROV[$t]=$n; done <<< "$(cat "$DB/provides" "$DB"/installed/*.provides 2>/dev/null)"
+}
+is_installed() { [ -f "$DB/installed/$1.info" ] || grep -q "^$1 " "$DB/base" 2>/dev/null; }
+inst_ver() { [ -f "$DB/installed/$1.info" ] && field "$DB/installed/$1.info" version || sed -n "s/^$1 //p" "$DB/base" 2>/dev/null; }
+is_auto() { ! grep -qx "$1" "$DB/world" 2>/dev/null; }
+# newer A B: version A comes after B (6.7.10_1 > 6.7.9_2) - a repository that is behind never downgrades anything
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | tail -n1)" = "$1" ]; }
+src_of() {   # where an installed package came from: its recorded source, else a guess for older installs
+  local f="$DB/installed/$1.info" s
+  s=$(field "$f" source)
+  [ -n "$s" ] || case "$(field "$f" desc)" in *"converted from deb"*) s=debian;; esac
+  [ -n "$s" ] || s=${FROM[$1]:-tpm}
+  [ "$s" = @local ] && s=local
+  echo "$s"
+}
+upgradable() {   # every installed record is read in one pass: a few programs per package made 'update' take half a minute
+  local n v s d
+  while IFS=$'\x1f' read -r n v s d; do
+    [ -n "$n" ] || continue
+    [ -n "$s" ] || case "$d" in *"converted from deb"*) s=debian;; esac
+    [ "$s" = debian ] && continue
+    [ -n "${VER[$n]}" ] && newer "${VER[$n]}" "$v" && echo "$n"
+  done < <(awk -F= '
+    function out() { if (seen) printf "%s\037%s\037%s\037%s\n", f["name"], f["version"], f["source"], f["desc"]; split("", f); seen = 0 }
+    FNR == 1 { out() }
+    { seen = 1; k = $1; if (index($0, "=") && !(k in f)) { x = substr($0, length(k) + 2); if (x ~ /^".*"$/) x = substr(x, 2, length(x) - 2); f[k] = x } }
+    END { out() }' "$DB"/installed/*.info 2>/dev/null)
+}
+
+remote() { local f=${1:+${FROM[$1]}}; [ -n "$f" ] || return 1; case "${LOC[$f]}" in http://*|https://*) return 0;; esac; return 1; }
+pkg_file() {   # (an empty name or a package from no repository must not be used as a lookup key: "bad array subscript")
+  [ -n "$1" ] || return 0
+  [ -n "${LOCAL[$1]}" ] && { echo "${LOCAL[$1]}"; return; }
+  local f=${FROM[$1]}
+  if remote "$1"; then echo "$CACHE/$1-${VER[$1]}.tpm"; else echo "${f:+${LOC[$f]}}/$1-${VER[$1]}.tpm"; fi
+}
+pkg_size() { local f; f=$(pkg_file "$1"); stat -c %s "$f" 2>/dev/null || echo 0; }
+
+fetch_all() {   # download what comes from http repositories (pacman's "Retrieving packages")
+  local n list=() i=0
+  for n in "$@"; do remote "$n" && [ ! -s "$(pkg_file "$n")" ] && list+=("$n"); done
+  [ ${#list[@]} -gt 0 ] || return 0
+  mkdir -p "$CACHE"
+  hdr "Retrieving packages..."
+  for n in "${list[@]}"; do
+    i=$((i + 1))
+    local u="$n-${VER[$n]}.tpm"; u=${u//+/%2B}          # a '+' in a URL (gtk+3, libstdc++) reads as a space on some hosts
+    wget -q -O "$CACHE/$n-${VER[$n]}.tpm.part" "${LOC[${FROM[$n]}]}/$u" ||
+      { rm -f "$CACHE/$n-${VER[$n]}.tpm.part"; die "failed retrieving $n-${VER[$n]}.tpm"; }
+    mv "$CACHE/$n-${VER[$n]}.tpm.part" "$CACHE/$n-${VER[$n]}.tpm"
+    step $i ${#list[@]} "downloading" "$n-${VER[$n]}"
+  done
+}
+
+# ---------------- dependency resolution: fills PLAN (install order: dependencies first) ----------------
+declare -A SEEN; PLAN=(); MISSING=()
+resolve() {   # $1 = a dependency as written in PKGINFO
+  local d=${1%%[<>=~]*} p x
+  case "$1" in '!'*|'') return;; esac
+  [ -n "$d" ] || return
+  [ -n "${IPROV[$d]}" ] && return
+  is_installed "$d" && return
+  if [ -n "${VER[$d]}" ]; then p=$d; else p=${PROV[$d]}; fi
+  [ -n "$p" ] || { say "  searching ${CYN}$1${R} -> ${RED}not found${R}"; MISSING+=("$1"); return; }
+  is_installed "$p" && return
+  [ -n "${SEEN[$p]}" ] && return
+  SEEN[$p]=1
+  if [ "$p" = "$d" ]; then say "  searching ${CYN}$d${R} -> ${GRN}found${R} ${VER[$p]} (${FROM[$p]})"
+  else say "  searching ${CYN}$d${R} -> ${GRN}found${R} $p ${VER[$p]} (${FROM[$p]})"; fi
+  for x in ${DEP[$p]}; do resolve "$x"; done
+  PLAN+=("$p")
+}
+add_install_if() {   # like apk: a package whose install_if names only installed/planned packages comes along
+  local n c ok changed=1
+  while [ $changed = 1 ]; do
+    changed=0
+    for n in "${!IIF[@]}"; do
+      [ -n "${SEEN[$n]}" ] && continue
+      is_installed "$n" && continue
+      ok=1
+      for c in ${IIF[$n]}; do
+        case "$c" in
+          '!'*) c=${c#!}; c=${c%%[<>=~]*}; [ -n "$c" ] || continue; { [ -n "${SEEN[$c]}" ] || is_installed "$c"; } && ok=0 ;;
+          *)    c=${c%%[<>=~]*}; [ -n "$c" ] || continue; [ -n "${SEEN[$c]}" ] || is_installed "$c" || ok=0 ;;
+        esac
+        [ $ok = 1 ] || break
+      done
+      [ $ok = 1 ] && { resolve "$n"; changed=1; }
+    done
+  done
+}
+
+# who (among installed packages, minus those in $2) needs package $1?
+needed_by() {   # one pass over the package records (it used to start a few programs per package per question)
+  local n=$1 provs
+  provs=" $n $(cut -d' ' -f1 "$DB/installed/$n.provides" 2>/dev/null | tr '
+' ' ') "
+  [ -n "$(ls "$DB"/installed/ 2>/dev/null)" ] || return 0
+  awk -v n="$n" -v skip=" $2 " -v provs="$provs" '
+    FNR == 1 { m = FILENAME; sub(/.*\//, "", m); sub(/\.info$/, "", m) }
+    /^depends=/ && m != n && !index(skip, " " m " ") {
+      v = substr($0, 9); gsub(/"/, "", v); k = split(v, a, " ")
+      for (i = 1; i <= k; i++) { d = a[i]; sub(/[<>=~].*/, "", d); if (index(provs, " " d " ")) { print m; break } } }
+  ' "$DB"/installed/*.info
+}
+
+# ---------------- the dnf-style transaction table ----------------
+T_INST=(); T_DEPS=(); T_UPG=(); T_RM=()
+row() { say " $(printf '%-30.30s %-8s %-22.22s %-10.10s %8s' "$1" x86_64 "$2" "$3" "$4")"; }
+show_transaction() {
+  local n total=0 s
+  say "Dependencies resolved."
+  rule
+  say "$(printf ' %-30s %-8s %-22s %-10s %8s' Package Arch Version Repository Size)"
+  rule
+  if [ ${#T_INST[@]} -gt 0 ]; then say "${B}Installing:${R}"; for n in "${T_INST[@]}"; do s=$(pkg_size "$n"); total=$((total + s)); row "$n" "${VER[$n]}" "${LOCAL[$n]:+@local}${LOCAL[$n]:-${FROM[$n]}}" "$(hsize "$s")"; done; fi
+  if [ ${#T_DEPS[@]} -gt 0 ]; then say "${B}Installing dependencies:${R}"; for n in "${T_DEPS[@]}"; do s=$(pkg_size "$n"); total=$((total + s)); row "$n" "${VER[$n]}" "${FROM[$n]}" "$(hsize "$s")"; done; fi
+  if [ ${#T_UPG[@]} -gt 0 ]; then say "${B}Upgrading:${R}"; for n in "${T_UPG[@]}"; do s=$(pkg_size "$n"); total=$((total + s)); row "$n" "${VER[$n]}" "${LOCAL[$n]:+@local}${LOCAL[$n]:-${FROM[$n]}}" "$(hsize "$s")"; say "     replacing $n $(inst_ver "$n")"; done; fi
+  if [ ${#T_RM[@]} -gt 0 ]; then say "${B}Removing:${R}"; for n in "${T_RM[@]}"; do row "$n" "$(inst_ver "$n")" "@System" "-"; done; fi
+  say
+  say "${B}Transaction Summary${R}"
+  rule
+  [ ${#T_INST[@]} -eq 0 ] && [ ${#T_DEPS[@]} -eq 0 ] || say "$(printf 'Install  %3d Package%s' $(( ${#T_INST[@]} + ${#T_DEPS[@]} )) "$([ $(( ${#T_INST[@]} + ${#T_DEPS[@]} )) = 1 ] || echo s)")"
+  [ ${#T_UPG[@]} -eq 0 ] || say "$(printf 'Upgrade  %3d Package%s' ${#T_UPG[@]} "$([ ${#T_UPG[@]} = 1 ] || echo s)")"
+  [ ${#T_RM[@]} -eq 0 ]  || say "$(printf 'Remove   %3d Package%s' ${#T_RM[@]} "$([ ${#T_RM[@]} = 1 ] || echo s)")"
+  say
+  [ $total -gt 0 ] && say "Total size: $(hsize $total)"
+}
+confirm() {   # dnf's question; -y answers it
+  [ -n "$YES" ] && return 0
+  local a; read -r -p "Is this ok [y/N]: " a
+  case "$a" in y|Y|yes|Yes) return 0;; *) echo "Operation aborted."; exit 1;; esac
+}
+
+# ---------------- doing the work ----------------
+ensure_accounts() {   # system groups/users that udev, dbus, polkit, X ... expect (normally made by pre-install scripts)
+  local g u
+  for g in tty dialout kmem input video audio lp disk cdrom floppy tape netdev kvm render sgx plugdev dbus polkitd; do
+    grep -q "^$g:" /etc/group || groupadd -r "$g" 2>/dev/null
+  done
+  for u in dbus polkitd; do
+    grep -q "^$u:" /etc/passwd || useradd -r -M -d /dev/null -s /sbin/nologin -g "$u" "$u" 2>/dev/null
+  done
+}
+run_triggers() {   # every installed package's trigger, once per transaction (font caches, icon caches, schemas ...)
+  local f n dirs d
+  ensure_accounts
+  command -v gdk-pixbuf-query-loaders >/dev/null && gdk-pixbuf-query-loaders --update-cache 2>/dev/null
+  command -v update-mime-database >/dev/null && update-mime-database /usr/share/mime 2>/dev/null
+  command -v glib-compile-schemas >/dev/null && [ -d /usr/share/glib-2.0/schemas ] && glib-compile-schemas /usr/share/glib-2.0/schemas 2>/dev/null
+  if command -v gtk-update-icon-cache >/dev/null; then
+    for d in /usr/share/icons/*/; do [ -f "$d/index.theme" ] && gtk-update-icon-cache -q -t -f "$d" 2>/dev/null; done
+  fi
+  command -v fc-cache >/dev/null && fc-cache -s 2>/dev/null
+  command -v update-desktop-database >/dev/null && update-desktop-database -q 2>/dev/null
+  for f in "$DB"/installed/*.trigger; do
+    [ -f "$f" ] || continue
+    n=$(basename "$f" .trigger); dirs=$(field "$DB/installed/$n.info" triggers)
+    # shellcheck disable=SC2086
+    sh "$f" $dirs >/dev/null 2>&1 || true
+  done
+}
+post_hooks() {
+  hdr "Running post-transaction hooks..."
+  run_triggers
+  step 1 1 "rebuilding" "caches (icons, fonts, mime)"
+  command -v timeos-services >/dev/null && timeos-services >/dev/null 2>&1      # newly installed services: switch them on
+  command -v timeos-desktop-filter >/dev/null && timeos-desktop-filter >/dev/null 2>&1   # each desktop's apps only in its own menu
+}
+
+# with timeos.tosh on the boot line, tosh is mounted over /usr/bin/bash: the file under it cannot be replaced until
+# that is taken off.  Changing bash therefore takes it off (bash is bash again until the next boot).
+unbind_bash() { if [ "$1" = bash ] && [ -z "${TPM_ROOT:-}" ] && mountpoint -q /usr/bin/bash 2>/dev/null; then umount -l /usr/bin/bash 2>/dev/null; fi; return 0; }
+install_one() {   # $1 = package name (from a repository or LOCAL)
+  unbind_bash "$1"
+  local f w n t
+  f=$(pkg_file "$1"); [ -f "$f" ] || die "missing $f - try: tpm update"
+  w=$(mktemp -d /tmp/tpm-pkg.XXXXXX)
+  meter "$M_I" "$M_N" "$M_V" "$1" 0
+  tar -xzf "$f" -C "$w" || { rm -rf "$w"; die "$f is damaged"; }
+  meter "$M_I" "$M_N" "$M_V" "$1" 10
+  n=$(field "$w/PKGINFO" name)
+  # merged /usr: a package folder that is a link on this system (/lib -> usr/lib, /sbin -> usr/bin ...) goes where
+  # the link points - copying a folder onto the link itself would fail (or replace it)
+  local d t
+  for d in bin sbin lib lib64 usr/sbin usr/lib64; do
+    [ -d "$w/files/$d" ] && [ ! -L "$w/files/$d" ] && [ -L "/$d" ] || continue
+    t=$(realpath "/$d"); mkdir -p "$w/files$t"
+    cp -a "$w/files/$d/." "$w/files$t/" && rm -rf "$w/files/$d"
+  done
+  # a folder the system already has keeps its own mode and owner: cp -a below would put the package's onto it.
+  # (a package whose files/ was made by mktemp -d is mode 700 - copied as is, that turned / into drwx------ and
+  # locked every user, sudo included, out of the whole system)
+  (cd "$w/files" && find . -type d) | while IFS= read -r d; do
+    [ -d "/$d" ] && [ ! -L "/$d" ] || continue
+    chmod --reference="/$d" "$w/files/$d" 2>/dev/null; chown --reference="/$d" "$w/files/$d" 2>/dev/null
+  done
+  [ -f "$w/scripts/pre-install" ] && { sh "$w/scripts/pre-install" "$(field "$w/PKGINFO" version)" >/dev/null 2>&1 || true; }
+  mkdir -p "$DB/installed"
+  (cd "$w/files" && find . ! -type d | sed 's#^\./#/#') > "$DB/installed/$n.files"
+  # --remove-destination: a file that is a link today (an "alternative" like cc, vi) is replaced, not written through
+  # the meter follows the copy: cp -v names every file and folder it writes (10% .. 95%)
+  local total; total=$(cd "$w/files" && find . | wc -l)
+  cp -av --remove-destination "$w/files/." / 2>/dev/null |
+    awk -v n="$total" '{ p = 10 + int(++c * 85 / (n > 0 ? n : 1)); if (p > 95) p = 95
+      if (p != last) { print p; fflush(); last = p } }' |
+    while read -r p; do meter "$M_I" "$M_N" "$M_V" "$1" "$p"; done
+  [ "${PIPESTATUS[0]}" = 0 ] || { rm -rf "$w"; echo; die "unpacking $n failed (disk full?)"; }
+  cp "$w/PKGINFO" "$DB/installed/$n.info"
+  grep -q '^source=' "$DB/installed/$n.info" || { t=${FROM[$n]:-local}; [ "$t" = @local ] && t=local; echo "source=$t" >> "$DB/installed/$n.info"; }
+  [ -f "$w/scripts/trigger" ] && cp "$w/scripts/trigger" "$DB/installed/$n.trigger"
+  { echo "$n $n"; for t in $(field "$w/PKGINFO" provides); do echo "${t%%=*} $n"; done; } > "$DB/installed/$n.provides"
+  [ -f "$w/scripts/post-install" ] && { sh "$w/scripts/post-install" "$(field "$w/PKGINFO" version)" >/dev/null 2>&1 || true; }
+  rm -rf "$w"
+}
+remove_one() {   # files go in batches (xargs), not one rm per file; its meter: files, then folders
+  local n=$1 f
+  [ -f "$DB/installed/$n.files" ] || return 0
+  unbind_bash "$n"
+  meter "$M_I" "$M_N" "$M_V" "$n" 5
+  # only what no other installed package owns: a package that took over files (socklog-timeos from socklog-void,
+  # a theme's config from its engine) must not lose them when the old owner is removed
+  find "$DB/installed" -name '*.files' ! -name "$n.files" -exec cat {} + 2>/dev/null | sort -u |
+    comm -23 <(sort -u "$DB/installed/$n.files") - | xargs -r -d '\n' rm -f -- 2>/dev/null
+  meter "$M_I" "$M_N" "$M_V" "$n" 70
+  sed 's#/[^/]*$##' "$DB/installed/$n.files" | sort -ru | grep -v '^$' |
+    xargs -r -d '\n' rmdir -p --ignore-fail-on-non-empty -- 2>/dev/null
+  rm -f "$DB/installed/$n".{files,info,trigger,provides}
+}
+world_add() { touch "$DB/world"; for n in "$@"; do grep -qx "$n" "$DB/world" || echo "$n" >> "$DB/world"; done; }
+world_del() { [ -f "$DB/world" ] || return 0; for n in "$@"; do sed -i "/^$n\$/d" "$DB/world"; done; }
+logtx() { echo "$*" >> "$DB/log"; }
+
+# run a transaction that is already in T_* (shown + confirmed by the caller)
+run_transaction() {
+  local n i=0 total=$(( ${#T_RM[@]} + ${#T_UPG[@]} + ${#T_DEPS[@]} + ${#T_INST[@]} ))
+  fetch_all "${T_UPG[@]}" "${T_DEPS[@]}" "${T_INST[@]}"
+  hdr "Processing package changes..."
+  for n in "${T_RM[@]}"; do i=$((i + 1)); M_I=$i M_N=$total M_V=removing; remove_one "$n"; step $i $total "removing" "$n"; done
+  for n in "${T_UPG[@]}"; do i=$((i + 1)); M_I=$i M_N=$total M_V=upgrading; remove_one "$n"; install_one "$n"; step $i $total "upgrading" "$n"; done
+  for n in "${T_DEPS[@]}" "${T_INST[@]}"; do i=$((i + 1)); M_I=$i M_N=$total M_V=installing; install_one "$n"; step $i $total "installing" "$n"; done
+  [ ${#T_INST[@]} -gt 0 ] || [ ${#T_DEPS[@]} -gt 0 ] || [ ${#T_UPG[@]} -gt 0 ] && post_hooks
+  say
+  say "${GRN}Complete!${R} ${CYN}($(took) - tpm undo takes it back, nothing is permanent)${R}"
+}
+
+# ---------------- desktops: tpm knows which desktop you run ----------------
+de_current() {   # plasma | gnome | xfce | (empty)
+  local d=${XDG_CURRENT_DESKTOP:-}
+  [ -n "$d" ] || d=$(head -n1 /etc/timeos-session 2>/dev/null)
+  case "${d,,}" in *plasma*|*kde*) echo plasma;; *gnome*) echo gnome;; *xfce*) echo xfce;; esac
+}
+de_label() { case "$1" in plasma) echo "KDE Plasma";; gnome) echo GNOME;; xfce) echo Xfce;; *) echo "$1";; esac; }
+de_of() {   # which desktop a package belongs to, by its name
+  case "$1" in
+    gnome|gnome-*|nautilus|nautilus-*|gdm|mutter|evince|loupe|totem|file-roller|baobab|epiphany|gjs|xdg-desktop-portal-gnome|libadwaita*|adwaita-*) echo gnome;;
+    kde-*|plasma-*|plasma|kf6-*|kio|kio-*|kwin*|konsole|dolphin|kate|okular|gwenview|ark|spectacle|kscreen*|breeze|breeze-*|xdg-desktop-portal-kde|sddm|sddm-*|kdeconnect*|kcalc|krunner) echo plasma;;
+    xfce4-*|xfce4|xfwm4|thunar|thunar-*|xfdesktop|mousepad|ristretto|lightdm*) echo xfce;;
+  esac
+}
+de_hidden() {   # 0 = hide this package from search / list: it belongs to another desktop than yours, and isn't installed
+  [ -z "$ALLDE" ] || return 1
+  local d cur; d=$(de_of "$1"); [ -n "$d" ] || return 1; cur=$(de_current); [ -n "$cur" ] || return 1
+  [ "$d" != "$cur" ] && ! is_installed "$1"
+}
+de_tag() {   # a small label after a package in search / list
+  local d cur; d=$(de_of "$1"); [ -n "$d" ] || return 0; cur=$(de_current)
+  if [ "$d" = "$cur" ]; then printf ' %s[for your desktop]%s' "$GRN" "$R"; else printf ' %s[%s]%s' "$CYN" "$(de_label "$d")" "$R"; fi
+}
+de_define_groups() {   # the desktop groups, known to tpm itself: tpm desktop install NAME  /  tpm install @desktop-NAME
+  GIDS+=(desktop-plasma desktop-gnome)
+  GNAME[desktop-plasma]="KDE Plasma desktop"; GDESC[desktop-plasma]="KDE Plasma with its core applications"
+  GPKG[desktop-plasma]="kde-plasma plasma-nm plasma-pa kscreen kde-gtk-config xdg-desktop-portal-kde"
+  GOPT[desktop-plasma]="dolphin konsole kate okular gwenview ark spectacle kio-extras breeze-gtk"
+  GNAME[desktop-gnome]="GNOME desktop"; GDESC[desktop-gnome]="GNOME shell with its core applications (pick it in the desktop menu at boot)"
+  GPKG[desktop-gnome]="gnome-shell gnome-session gnome-control-center nautilus gnome-keyring xdg-desktop-portal-gnome gnome-settings-daemon gdm"
+  GOPT[desktop-gnome]="gnome-console gnome-text-editor gnome-tweaks gnome-shell-extensions file-roller loupe evince"
+}
+cmd_desktop() {
+  local sub=${1:-status} cur de id p n have miss
+  shift 2>/dev/null
+  load_index; load_installed
+  case "$sub" in
+    status|"")
+      cur=$(de_current)
+      if [ -n "$cur" ]; then say "${B}Your desktop:${R} $(de_label "$cur")"; else say "${B}Your desktop:${R} none detected (text mode?)"; fi
+      say
+      for de in plasma gnome; do
+        id=desktop-$de; have=0; miss=
+        for p in ${GPKG[$id]}; do if is_installed "$p"; then have=$((have + 1)); else miss="$miss $p"; fi; done
+        n=$(set -- ${GPKG[$id]}; echo $#)
+        if [ -z "$miss" ]; then say "  ${GRN}=${R} $(de_label "$de")   installed"
+        elif [ "$have" -gt 0 ]; then say "  ${YEL}~${R} $(de_label "$de")   $have of $n core packages installed   (tpm desktop install $de)"
+        else say "    $(de_label "$de")   not installed   (tpm desktop install $de)"; fi
+      done
+      if [ -n "$cur" ] && [ -n "${GOPT[desktop-$cur]}" ]; then
+        miss=; for p in ${GOPT[desktop-$cur]}; do is_installed "$p" || [ -z "${VER[$p]}" ] || miss="$miss $p"; done
+        [ -n "$miss" ] && { say; say "Suggested for $(de_label "$cur"):${CYN}$miss${R}"; say "  install them with: tpm desktop install $cur --with-optional"; }
+      fi
+      say; say "Choose the desktop at boot: the menu before the login screen." ;;
+    install)
+      [ "$(id -u)" = 0 ] || die "you need to be root to do that"
+      de=${1:-}; case "$de" in kde) de=plasma;; esac
+      case "$de" in plasma|gnome) ;; *) die "usage: tpm desktop install plasma|gnome [--with-optional]";; esac
+      shift; cmd_group install "desktop-$de" "$@" ;;
+    *) die "usage: tpm desktop [status | install plasma|gnome [--with-optional]]" ;;
+  esac
+}
+de_hint() {   # after an install: a note about packages that belong to another desktop
+  local cur d n other=() ; cur=$(de_current); [ -n "$cur" ] || return 0
+  for n in "$@"; do d=$(de_of "$n"); [ -n "$d" ] && [ "$d" != "$cur" ] && other+=("$n"); done
+  [ ${#other[@]} -gt 0 ] && say "${YEL}note:${R} ${other[*]} belong to another desktop than yours ($(de_label "$cur")); they work, but bring that desktop's libraries"
+  return 0
+}
+
+# ---------------- groups (like dnf) ----------------
+declare -A GNAME GDESC GPKG GOPT; GIDS=()
+load_groups() {
+  local name loc id nm ds pk op
+  [ ${#GIDS[@]} -gt 0 ] && return
+  while read -r name loc; do
+    [ -f "$LISTS/$name.GROUPS" ] || continue
+    while IFS=$'\x1f' read -r id nm ds pk op; do
+      [ -n "$id" ] && [ -z "${GNAME[$id]}" ] || continue
+      GIDS+=("$id"); GNAME[$id]=$nm; GDESC[$id]=$ds; GPKG[$id]=$pk; GOPT[$id]=$op
+    done <<< "$(tr '\t' '\037' < "$LISTS/$name.GROUPS")"
+  done < "$LISTS/.sources" 2>/dev/null
+  de_define_groups
+  [ ${#GIDS[@]} -gt 0 ] || die "no package groups known - run: tpm update"
+}
+group_installed() { grep -qx "$1" "$DB/groups" 2>/dev/null; }
+group_id() {   # a group id or its name, any case
+  local q=${1,,} id
+  for id in "${GIDS[@]}"; do if [ "${id,,}" = "$q" ] || [ "${GNAME[$id],,}" = "$q" ]; then echo "$id"; return 0; fi; done
+  die "No group named '$1'   (see: tpm group list)"
+}
+mark() { local p; for p in "$@"; do if is_installed "$p"; then printf '%s' "${GRN}=${R}"; else printf ' '; fi; done; }
+
+cmd_group() {
+  local sub=$1 id q p opt= ids=() want=() keep=() gone=() all=()
+  shift
+  for q in "$@"; do case "$q" in --with-optional|--optional|--all) opt=1;; *) all+=("$q");; esac; done
+  load_index; load_installed; load_groups
+  for q in "${all[@]}"; do id=$(group_id "$q") || exit 1; ids+=("$id"); done
+  case "$sub" in
+    list|ls|"")
+      say "${B}Installed Groups:${R}"
+      for id in "${GIDS[@]}"; do group_installed "$id" && say "   ${GNAME[$id]} ${CYN}($id)${R}"; done
+      say "${B}Available Groups:${R}"
+      for id in "${GIDS[@]}"; do group_installed "$id" || say "   ${GNAME[$id]} ${CYN}($id)${R}"; done ;;
+    info)
+      [ ${#ids[@]} -gt 0 ] || die "usage: tpm group info ID..."
+      for id in "${ids[@]}"; do
+        say "Group: ${B}${GNAME[$id]}${R}"; say " Group-Id: $id"; say " Description: ${GDESC[$id]}"
+        say " Mandatory Packages:"; for p in ${GPKG[$id]}; do say "   $(mark "$p") $p"; done
+        if [ -n "${GOPT[$id]// /}" ]; then say " Optional Packages:"; for p in ${GOPT[$id]}; do say "   $(mark "$p") $p"; done; fi
+        say
+      done
+      say "(${GRN}=${R} installed;  install with: tpm group install ID [--with-optional])" ;;
+    install)
+      [ ${#ids[@]} -gt 0 ] || die "usage: tpm group install ID... [--with-optional]"
+      for id in "${ids[@]}"; do
+        for p in ${GPKG[$id]}; do want+=("$p"); done
+        [ -n "$opt" ] && for p in ${GOPT[$id]}; do want+=("$p"); done
+      done
+      hdr "Group: $(for id in "${ids[@]}"; do printf '%s ' "${GNAME[$id]}"; done)"
+      local avail=() miss=()   # like dnf: a group package no repository has is skipped, not fatal
+      for p in "${want[@]}"; do   # (a package of the base system is no repository's, but it is there already)
+        if [ -n "${VER[$p]}" ] || [ -n "${PROV[$p]}" ] || [ -n "${IPROV[$p]}" ] || is_installed "$p"; then avail+=("$p"); else miss+=("$p"); fi
+      done
+      [ ${#miss[@]} -gt 0 ] && warn "No match for group package: ${miss[*]}"
+      [ ${#avail[@]} -gt 0 ] || die "none of the group's packages are in the repositories (try: tpm update)"
+      QUIET_ALREADY=1 cmd_install "${avail[@]}"
+      for id in "${ids[@]}"; do group_installed "$id" || echo "$id" >> "$DB/groups"; done ;;
+    remove|erase)
+      [ ${#ids[@]} -gt 0 ] || die "usage: tpm group remove ID..."
+      for id in "${ids[@]}"; do for p in ${GPKG[$id]} ${GOPT[$id]}; do
+        [ -f "$DB/installed/$p.info" ] && case " ${gone[*]} " in *" $p "*) ;; *) gone+=("$p");; esac; done; done
+      local final=()
+      for p in "${gone[@]}"; do if [ -n "$(needed_by "$p" "${gone[*]}")" ]; then keep+=("$p"); else final+=("$p"); fi; done
+      [ ${#keep[@]} -gt 0 ] && say "Keeping (other packages need them): ${keep[*]}"
+      if [ ${#final[@]} -gt 0 ]; then cmd_remove "${final[@]}"; else say "Nothing to remove."; fi
+      for id in "${ids[@]}"; do sed -i "/^$id\$/d" "$DB/groups" 2>/dev/null; done
+      say "(their dependencies stay - 'tpm autoremove' clears the ones nothing needs)" ;;
+    *) die "usage: tpm group list | info ID | install ID [--with-optional] | remove ID" ;;
+  esac
+}
+
+# 'tpm install @group' like dnf
+install_entry() {
+  local a args=() gids=() id p
+  for a in "$@"; do
+    if [ "${a#@}" != "$a" ]; then
+      load_index; load_groups; id=$(group_id "${a#@}") || exit 1; gids+=("$id")
+      for p in ${GPKG[$id]}; do args+=("$p"); done
+    else args+=("$a"); fi
+  done
+  cmd_install "${args[@]}"
+  for id in "${gids[@]}"; do group_installed "$id" || echo "$id" >> "$DB/groups"; done
+  de_hint "${args[@]}"
+}
+
+# ---------------- commands ----------------
+cmd_install() {
+  local want=() n pi nm
+  [ $# -gt 0 ] || die "usage: tpm install NAME..."
+  for n in "$@"; do [[ "$n" == *.tpm ]] && [ -f "$n" ] && TPM_LOCAL_ONLY=1; done    # a local file needs no repository
+  load_index; load_installed
+  for n in "$@"; do
+    [ -n "$n" ] || continue
+    if [[ "$n" == *.tpm ]] && [ -f "$n" ]; then   # a local package file (tpm build, tpm kernel build)
+      pi=$(tar -xzOf "$n" PKGINFO 2>/dev/null) || die "$n is not a tpm package"
+      nm=$(echo "$pi" | sed -n 's/^name=//p'); [ -n "$nm" ] || die "$n has no name"
+      VER[$nm]=$(echo "$pi" | sed -n 's/^version=//p'); DEP[$nm]=$(echo "$pi" | sed -n 's/^depends=//p' | tr -d '"')
+      LOCAL[$nm]=$(realpath "$n"); FROM[$nm]=@local; n=$nm
+    fi
+    if [ -f "$DB/installed/$n.info" ] && [ -n "${VER[$n]}" ] && { newer "${VER[$n]}" "$(inst_ver "$n")" || [ -n "${LOCAL[$n]}" ]; }; then
+      T_UPG+=("$n"); continue
+    fi
+    [ -n "${VER[$n]}" ] || [ -n "${PROV[$n]}" ] || die "Unable to find a match: $n   (try: tpm search ${n%%-*})"
+    [ -z "${VER[$n]}" ] && [ -n "${IPROV[$n]}" ] && { say "Package $n is provided by ${IPROV[$n]}, which is already installed."; continue; }
+    is_installed "$n" && { [ -n "$QUIET_ALREADY" ] || say "Package $n-$(inst_ver "$n") is already installed."; world_add "$n"; continue; }
+    want+=("$n"); resolve "$n"
+  done
+  add_install_if
+  [ ${#MISSING[@]} = 0 ] || warn "not in any repository, skipped: ${MISSING[*]}"
+  local w=" ${want[*]} "
+  for n in "${PLAN[@]}"; do case "$w" in *" $n "*) T_INST+=("$n");; *) T_DEPS+=("$n");; esac; done
+  if [ ${#T_INST[@]} -eq 0 ] && [ ${#T_DEPS[@]} -eq 0 ] && [ ${#T_UPG[@]} -eq 0 ]; then say "Nothing to do."; say "${GRN}Complete!${R} ${CYN}($(took))${R}"; return 0; fi
+  show_transaction; confirm; run_transaction
+  world_add "${want[@]}"
+  [ ${#PLAN[@]} -gt 0 ] && logtx "install ${PLAN[*]}"
+  [ ${#T_UPG[@]} -gt 0 ] && logtx "upgrade ${T_UPG[*]}"
+  for n in "${T_UPG[@]}"; do [ "$n" = linux ] && say "The new kernel is used from the next boot on (reboot)."; done
+  return 0
+}
+
+cmd_upgrade() {
+  load_index; load_installed
+  # shellcheck disable=SC2207
+  T_UPG=($(upgradable))
+  local n x
+  for n in "${T_UPG[@]}"; do SEEN[$n]=1; done
+  for n in "${T_UPG[@]}"; do for x in ${DEP[$n]}; do resolve "$x"; done; done   # a dependency the new version added
+  # new install_if companions of what is installed come along, like apt's "new packages"
+  add_install_if; T_DEPS=("${PLAN[@]}")
+  if [ ${#T_UPG[@]} -eq 0 ] && [ ${#T_DEPS[@]} -eq 0 ]; then say "Dependencies resolved."; say "Nothing to do."; say "${GRN}Complete!${R} ${CYN}($(took))${R}"; return 0; fi
+  show_transaction; confirm; run_transaction
+  [ ${#T_UPG[@]} -gt 0 ] && logtx "upgrade ${T_UPG[*]}"
+  [ ${#T_DEPS[@]} -gt 0 ] && logtx "install ${T_DEPS[*]}"
+  for n in "${T_UPG[@]}"; do [ "$n" = linux ] && say "The new kernel is used from the next boot on (reboot)."; done
+  return 0
+}
+
+cmd_remove() {
+  local n rd
+  [ $# -gt 0 ] || die "usage: tpm remove NAME..."
+  for n in "$@"; do
+    [ -f "$DB/installed/$n.info" ] || { grep -q "^$n " "$DB/base" 2>/dev/null && die "$n is part of the base system"; die "No match for argument: $n"; }
+    rd=$(needed_by "$n" "$*" | sort -u | tr '\n' ' ')
+    [ -z "$rd" ] || [ -n "$FORCE" ] || die "$n is needed by: $rd(remove those too, or: tpm remove -f $n)"
+    T_RM+=("$n")
+  done
+  TPM_LOCAL_ONLY=1 load_index 2>/dev/null; show_transaction; confirm; run_transaction
+  world_del "${T_RM[@]}"; logtx "remove ${T_RM[*]}"
+}
+
+cmd_autoremove() {   # dependencies nothing needs any more (and you never asked for)
+  local gone
+  # mark and sweep, in one awk: what you asked for (world) and everything it needs (directly or through what a
+  # package provides) stays; any other automatically installed package goes.
+  gone=$(cd "$DB/installed" 2>/dev/null && awk -v W="$DB/world" '
+    BEGIN { while ((getline l < W) > 0) if (l != "") want[l] = 1 }
+    FILENAME ~ /\.provides$/ { prov[$1] = $2; next }
+    FNR == 1 { m = FILENAME; sub(/\.info$/, "", m); inst[m] = 1 }
+    /^depends=/ { v = substr($0, 9); gsub(/"/, "", v); deps[m] = v }
+    END {
+      for (p in want) if (p in inst) { alive[p] = 1; q[++t] = p }
+      for (h = 1; h <= t; h++) {
+        k = split(deps[q[h]], a, " ")
+        for (i = 1; i <= k; i++) { d = a[i]; sub(/[<>=~].*/, "", d); if (d ~ /^!/ || d == "") continue
+          if (!(d in inst) && (d in prov)) d = prov[d]
+          if ((d in inst) && !(d in alive)) { alive[d] = 1; q[++t] = d } } }
+      for (p in inst) if (!(p in alive)) printf "%s ", p
+    }' *.provides *.info 2>/dev/null)
+  # shellcheck disable=SC2206
+  T_RM=($gone)
+  [ ${#T_RM[@]} -gt 0 ] || { say "Dependencies resolved."; say "Nothing to do."; say "${GRN}Complete!${R} ${CYN}($(took))${R}"; return 0; }
+  TPM_LOCAL_ONLY=1 load_index 2>/dev/null; show_transaction; confirm; run_transaction
+  logtx "remove ${T_RM[*]}"
+}
+
+cmd_undo() {
+  local last op n
+  [ -s "$DB/log" ] || die "nothing to undo"
+  last=$(tail -n1 "$DB/log"); op=${last%% *}
+  # shellcheck disable=SC2086
+  set -- ${last#* }
+  case "$op" in
+    install) hdr "Undo: removing $*"; local i=0; for n in $(printf '%s\n' "$@" | tac); do i=$((i + 1)); remove_one "$n"; step $i $# "removing" "$n"; done; world_del "$@" ;;
+    upgrade) die "an upgrade can't be undone with tpm undo (install the older .tpm file instead)" ;;
+    remove)  hdr "Undo: reinstalling $*"; load_index; load_installed; fetch_all "$@"; local i=0
+             for n in "$@"; do i=$((i + 1)); M_I=$i M_N=$# M_V=installing; install_one "$n"; step $i $# "installing" "$n"; done; post_hooks; world_add "$@" ;;
+  esac
+  sed -i '$d' "$DB/log"
+  say "${GRN}Complete!${R} ${CYN}($(took))${R}"
+}
+
+cmd_search() {   # apt's look
+  local n q=${1:-}
+  load_index
+  say "Sorting... Done"; say "Full Text Search... Done"
+  for n in "${!VER[@]}"; do
+    de_hidden "$n" && continue
+    case "$n ${DESC[$n]}" in *"$q"*) printf "%s\t%s\t%s\t%s\t%s\n" "$n" "${VER[$n]}" "${FROM[$n]}" "$(is_installed "$n" && echo ' [installed]')" "${DESC[$n]}";; esac
+  done | sort | tr '\t' '\037' | while IFS=$'\x1f' read -r n v r i d; do
+    printf "${GRN}%s${R}/%s %s x86_64${CYN}%s${R}%s\n  %s\n\n" "$n" "$r" "$v" "$i" "$(de_tag "$n")" "$d"
+  done
+}
+
+cmd_list() {
+  local f n mode=${1:---installed}
+  [ "$mode" = --installed ] || { load_index; load_installed; }
+  say "Listing... Done"
+  case "$mode" in
+    --upgradable)
+      for n in $(upgradable); do printf "${GRN}%s${R}/%s %s x86_64 [upgradable from: %s]\n" "$n" "${FROM[$n]}" "${VER[$n]}" "$(inst_ver "$n")"; done ;;
+    --all)
+      for n in "${!VER[@]}"; do de_hidden "$n" && continue; printf "%s/%s %s x86_64%s%s\n" "$n" "${FROM[$n]}" "${VER[$n]}" "$(is_installed "$n" && echo ' [installed]')" "$(de_tag "$n")"; done | sort ;;
+    *)
+      for f in "$DB"/installed/*.info; do
+        [ -f "$f" ] || { echo "(nothing installed with tpm yet - try: tpm search, tpm install xfce)"; return; }
+        n=$(field "$f" name)
+        printf "${GRN}%s${R}/%s,now %s x86_64 [installed%s]\n" "$n" "$(src_of "$n")" "$(field "$f" version)" "$(is_auto "$n" && echo ',automatic')"
+      done ;;
+  esac
+}
+
+cmd_show() {   # apt show
+  local n=$1
+  [ -n "$n" ] || die "usage: tpm show NAME"
+  load_index
+  if [ -f "$DB/installed/$n.info" ]; then
+    printf "Package: %s\nVersion: %s\nState: installed%s\nSource: %s\nDepends: %s\nInstalled-Files: %s\nDescription: %s\n" \
+      "$n" "$(inst_ver "$n")" "$(is_auto "$n" && echo ' (automatic)')" "$(src_of "$n")" "$(field "$DB/installed/$n.info" depends)" \
+      "$(wc -l < "$DB/installed/$n.files")" "$(field "$DB/installed/$n.info" desc)"
+    [ -n "${VER[$n]}" ] && [ "${VER[$n]}" != "$(inst_ver "$n")" ] && echo "Upgradable-To: ${VER[$n]}"
+  elif [ -n "${VER[$n]}" ]; then
+    printf "Package: %s\nVersion: %s\nState: not installed\nRepository: %s\nDownload-Size: %s\nDepends: %s\nDescription: %s\n" \
+      "$n" "${VER[$n]}" "${FROM[$n]}" "$(hsize "$(pkg_size "$n")")" "${DEP[$n]}" "${DESC[$n]}"
+  elif is_installed "$n"; then printf "Package: %s\nVersion: %s\nState: installed (base system)\n" "$n" "$(inst_ver "$n")"
+  else die "No packages found: $n"; fi
+}
+
+cmd_files() { [ -f "$DB/installed/$1.files" ] || die "$1 is not installed with tpm"; cat "$DB/installed/$1.files"; }
+cmd_owns()  { local f; f=$(realpath -m "$1"); grep -lxF "$f" "$DB"/installed/*.files 2>/dev/null | xargs -r -n1 basename | sed 's/\.files$//' | grep . || echo "no tpm package owns $f"; }
+
+cmd_restore() {   # reinstall what you had asked for (world)
+  [ -s "$DB/world" ] || return 0
+  YES=1; QUIET=1
+  # shellcheck disable=SC2046
+  cmd_install $(cat "$DB/world")
+}
+
+cmd_fix() {   # install what install_if rules ask for (packages installed before tpm knew them), then caches
+  load_index; load_installed; add_install_if
+  T_DEPS=("${PLAN[@]}")
+  if [ ${#T_DEPS[@]} -gt 0 ]; then show_transaction; confirm; run_transaction; logtx "install ${T_DEPS[*]}"
+  else post_hooks; say "${GRN}Complete!${R} ${CYN}($(took))${R}"; fi
+}
+
+cmd_build() {
+  local dir=${1:-.} name ver out
+  [ -f "$dir/PKGINFO" ] && [ -d "$dir/files" ] || die "usage: tpm build DIR   (DIR holds PKGINFO and files/ = the tree to put on /)"
+  name=$(field "$dir/PKGINFO" name); ver=$(field "$dir/PKGINFO" version)
+  [ -n "$name" ] && [ -n "$ver" ] || die "PKGINFO needs name= and version="
+  out="$PWD/$name-$ver.tpm"
+  mkdir -p "$dir/scripts"
+  chmod 755 "$dir/files"   # files/ stands for / itself (mktemp -d makes it 700)
+  tar -C "$dir" --owner=0 --group=0 --numeric-owner -czf "$out" PKGINFO files scripts || die "packing failed"
+  echo "built $out"
+}
+
+usage() {
+  cat <<EOF
+${B}tpm${R} - the timeOS package manager  ${CYN}(Time Machine Package: nothing is permanent)${R}
+  ${B}tpm update${R}               refresh the package lists from /etc/tpm/sources.list
+  ${B}tpm upgrade${R}              install newer versions of everything (new kernel too)
+  ${B}tpm install${R} NAME...      install with all dependencies   (try: tpm install firefox)
+  ${B}tpm install${R} FILE.tpm     install or upgrade from a package file
+  ${B}tpm reinstall${R} NAME...    put a package's files back (repairs missing or damaged files)
+  ${B}tpm remove${R} NAME...       remove (refuses if something still needs it; -f to force)
+  ${B}tpm autoremove${R}           remove dependencies nothing needs any more
+  ${B}tpm undo${R}                 take back the last install / remove
+  ${B}tpm group list${R}           package groups (like dnf):  ${B}tpm group info${R} ID,  ${B}tpm group install${R} ID [--with-optional]
+                           ${B}tpm group remove${R} ID,  or simply: tpm install @ID
+  ${B}tpm desktop${R}              which desktop you run, what is installed for it;  ${B}tpm desktop install${R} plasma|gnome [--with-optional]
+  ${B}tpm search${R} WORD          find packages  (packages of another desktop than yours are hidden; ${B}--all-desktops${R} shows them)
+  ${B}tpm show${R} NAME            details of a package
+  ${B}tpm list${R} [--installed|--upgradable|--all]
+  ${B}tpm files${R} NAME / ${B}owns${R} FILE   files of a package / which package a file came from
+  ${B}tpm fix${R}                  add missing companion packages + rebuild caches   (${B}tpm triggers${R}: caches only)
+  ${B}tpm kernel build${R}         compile the kernel on timeOS and install it (tpm kernel help)
+  ${B}tpm get${R} NAME...          find NAME in Debian's repository, convert and install it   (${B}tpm get -s${R} WORD: search)
+                           (needs: tpm install tpm-convert)
+  ${B}tpm adopt${R}                take over the packages Void's xbps installed (tpm updates them from then on)
+  ${B}tpm build${R} DIR            make NAME-VERSION.tpm from DIR/PKGINFO + DIR/files/
+  ${B}tpm convert${R} FILE...      .deb / .rpm / .pkg.tar.zst -> .tpm   (needs: tpm install tpm-convert; -i installs too)
+  options: -y (assume yes), -q (quiet), -f (force)
+EOF
+}
+
+# adopt: take over every package Void's xbps installed (the base system came that way, and anything installed with
+# xbps-install since): each becomes a tpm package like any other - its files, version, dependencies, what it
+# provides, whether you asked for it - so 'tpm upgrade' updates it and 'tpm remove' / 'tpm owns' know it.  The
+# "base" list (packages tpm only knew by name and never updated) shrinks by what was adopted.  xbps itself is left
+# in place; timeos-services takes it out once this succeeded.  Needs python3 (to read xbps's database).
+cmd_adopt() {
+  local db; db=$(ls /var/db/xbps/pkgdb-*.plist 2>/dev/null | sort | tail -n1)
+  [ -n "$db" ] || { say "no xbps package database - nothing to adopt"; return 0; }
+  command -v python3 >/dev/null || die "tpm adopt needs python3"
+  mkdir -p "$DB/installed"
+  local out; out=$(python3 -I - "$db" "$DB" <<'PYEOF'
+import os, plistlib, re, sys
+dbfile, tdb = sys.argv[1], sys.argv[2]
+xdir = os.path.dirname(dbfile)
+inst = os.path.join(tdb, 'installed')
+def split(pv):
+    i = pv.rfind('-'); return (pv[:i], pv[i + 1:]) if i > 0 else (pv, '')
+def depname(d):     # same rules as the repository's converter (xbps2tpm.py)
+    if d.startswith('virtual?'): d = d[8:]
+    m = re.search(r'[<>=]', d)
+    if m: return d[:m.start()]
+    return split(d)[0] if re.search(r'-[^-]*\d[^-]*$', d) else d
+def uniq(xs):
+    o = []
+    for x in xs:
+        if x and x not in o: o.append(x)
+    return o
+with open(dbfile, 'rb') as f:
+    pkgs = plistlib.load(f)
+world = set()
+try:
+    world = {l.strip() for l in open(os.path.join(tdb, 'world')) if l.strip()}
+except OSError:
+    pass
+adopted, kept, manual = [], 0, []
+for xname, d in sorted(pkgs.items()):
+    if not isinstance(d, dict) or 'pkgver' not in d:
+        continue
+    name, ver = split(d['pkgver'])
+    prov = uniq(depname(x) for x in d.get('provides', []))
+    if name.endswith('-void'):                      # socklog-void -> socklog-timeos (the old name still works)
+        prov.append(name); name = name[:-5] + '-timeos'
+    if os.path.exists(os.path.join(inst, name + '.info')):
+        kept += 1; continue                         # tpm owns it already
+    files = []
+    try:
+        with open(os.path.join(xdir, '.%s-files.plist' % xname), 'rb') as f:
+            fl = plistlib.load(f)
+        for k in ('files', 'conf_files', 'links'):
+            files += [e['file'] for e in fl.get(k, []) if isinstance(e, dict) and 'file' in e]
+    except OSError:
+        pass
+    desc = re.sub(r'[\t\n"]', ' ', d.get('short_desc', '')).strip()
+    desc = re.sub(r'\bVoid( Linux)?\b', 'timeOS', desc)
+    deps = ' '.join(uniq(depname(x) for x in d.get('run_depends', [])))
+    tmp = os.path.join(inst, '.adopt-' + name)
+    with open(tmp + '.files', 'w') as f:
+        f.write(''.join(p + '\n' for p in sorted(set(files))))
+    with open(tmp + '.provides', 'w') as f:
+        f.write('%s %s\n' % (name, name) + ''.join('%s %s\n' % (t, name) for t in prov))
+    with open(tmp + '.info', 'w') as f:             # written last: a package counts as installed by its .info
+        f.write('name=%s\nversion=%s\ndesc="%s"\ndepends="%s"\nprovides="%s"\ntriggers=""\ninstall_if=""\n'
+                % (name, ver, desc, deps, ' '.join(prov)))
+    for ext in ('files', 'provides', 'info'):
+        os.replace(tmp + '.' + ext, os.path.join(inst, name + '.' + ext))
+    adopted.append(name)
+    if not d.get('automatic-install') and name not in world:
+        manual.append(name)
+if manual:
+    with open(os.path.join(tdb, 'world'), 'a') as f:
+        f.write(''.join(n + '\n' for n in manual))
+# what was adopted is no longer only "base"
+gone = set(adopted) | {n[:-7] + '-void' for n in adopted if n.endswith('-timeos')}
+for fn, col in (('base', 0), ('provides', 1)):
+    p = os.path.join(tdb, fn)
+    try:
+        lines = open(p).read().splitlines()
+    except OSError:
+        continue
+    keep = [l for l in lines if len(l.split()) <= col or l.split()[col] not in gone]
+    with open(p + '.new', 'w') as f:
+        f.write(''.join(l + '\n' for l in keep))
+    os.replace(p + '.new', p)
+print('%d %d %d' % (len(adopted), kept, len(manual)))
+PYEOF
+) || die "adopting the xbps packages failed"
+  set -- $out
+  logtx "adopt $1 packages from xbps"
+  say "${GRN}Adopted $1 package$([ "$1" = 1 ] || echo s) from xbps${R} ($3 you installed yourself, $2 tpm had already) - tpm updates them from now on."
+}
+
+# installs/removes are undone with 'tpm undo', so keep them out of the file time machine's history
+tm_pause() { echo pause > /proc/timemachine 2>/dev/null; trap 'echo resume > /proc/timemachine 2>/dev/null' EXIT; }
+
+# only one tpm changes packages at a time (like apt's lock): the next one waits for it.  A tpm started by one that
+# already holds the lock (package scripts, the kernel tools) goes ahead - it is part of the same job.
+LOCKF=/run/lock/tpm.lock
+take_lock() {
+  [ -n "$TPM_LOCKED" ] && [ -d "/proc/$TPM_LOCKED" ] && return 0
+  command -v flock >/dev/null 2>&1 || return 0
+  mkdir -p "${LOCKF%/*}" 2>/dev/null
+  exec 9>>"$LOCKF" || return 0
+  if ! flock -n 9; then
+    local p c; p=$(cat "$LOCKF.pid" 2>/dev/null); c=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-50)
+    echo "${YEL}::${R} Waiting for another tpm to finish${p:+ (pid $p${c:+: $c})} ... ${CYN}(Ctrl+C to give up)${R}" >&2
+    flock -w 900 9 || die "another tpm is still running - try again when it is done"
+  fi
+  echo $$ > "$LOCKF.pid"; export TPM_LOCKED=$$
+}
+T0=$(date +%s)
+took() { local t=$(( $(date +%s) - T0 )); [ "$t" -ge 60 ] && echo "$((t / 60))m$((t % 60))s" || echo "${t}s"; }
+
+# options anywhere, like apt:  tpm -y install NAME  /  tpm install -y NAME
+ARGS=(); for a in "$@"; do case "$a" in -y|--yes|--assume-yes) YES=1;; -q|--quiet) QUIET=1;; -f|--force) FORCE=1;; --all-desktops) ALLDE=1;; *) [ -n "$a" ] && ARGS+=("$a");; esac; done
+set -- "${ARGS[@]}"
+if [ -f /usr/lib/tosh/tpm.bash ]; then . /usr/lib/tosh/tpm.bash; fi   # tosh
+cmd=$1; shift 2>/dev/null
+case "$cmd" in
+  install|add|i|reinstall|remove|rm|del|erase|purge|autoremove|undo|restore|fix|upgrade|dist-upgrade|full-upgrade|update|refresh|groupinstall|groupremove|adopt)
+    [ "$(id -u)" = 0 ] || die "you need to be root to do that (try: su)"
+    take_lock
+    [ -w /proc/timemachine ] && [ "$TPM_NO_PAUSE" != 1 ] && tm_pause ;;
+esac
+case "$cmd" in
+  update|refresh)                    cmd_update ;;
+  upgrade|dist-upgrade|full-upgrade) cmd_upgrade ;;
+  install|add|i)                     install_entry "$@" ;;
+  reinstall)                         [ $# -gt 0 ] || die "usage: tpm reinstall NAME..."
+                                     load_index; load_installed
+                                     for n in "$@"; do is_installed "$n" || die "$n is not installed"; [ -n "${VER[$n]}" ] || die "$n is not in the repositories"; done
+                                     hdr "Reinstalling: $*"; fetch_all "$@"; i=0
+                                     for n in "$@"; do i=$((i + 1)); M_I=$i M_N=$# M_V=reinstalling; install_one "$n"; step $i $# "reinstalling" "$n"; done
+                                     post_hooks; say "${GRN}Complete!${R} ${CYN}($(took))${R}" ;;
+  group|groups)                      [ "$1" = list ] || [ "$1" = info ] || [ -z "$1" ] || [ "$(id -u)" = 0 ] || die "you need to be root"
+                                     cmd_group "$@" ;;
+  desktop|de)                        [ "$1" != install ] || [ "$(id -u)" = 0 ] || die "you need to be root to do that (try: su)"
+                                     [ "$1" != install ] || take_lock
+                                     cmd_desktop "$@" ;;
+  grouplist)                         cmd_group list ;;
+  groupinfo)                         cmd_group info "$@" ;;
+  groupinstall)                      cmd_group install "$@" ;;
+  groupremove)                       cmd_group remove "$@" ;;
+  remove|rm|del|erase|purge)         cmd_remove "$@" ;;
+  autoremove)                        cmd_autoremove ;;
+  undo)                              cmd_undo ;;
+  search|s)                          cmd_search "$1" ;;
+  show|info)                         cmd_show "$1" ;;
+  list|ls)                           cmd_list "$1" ;;
+  files)                             cmd_files "$1" ;;
+  owns)                              cmd_owns "$1" ;;
+  build)                             cmd_build "$1" ;;
+  restore)                           cmd_restore ;;
+  fix)                               cmd_fix ;;
+  adopt)                             cmd_adopt ;;
+  triggers)                          post_hooks ;;
+  kernel)                            exec /usr/bin/tpm-kernel "$@" ;;
+  get)                               command -v tpm-convert >/dev/null || die "tpm get comes with the converter - first: tpm install tpm-convert"
+                                     exec tpm-convert ${YES:+--yes} --get "$@" ;;
+  convert)                           command -v tpm-convert >/dev/null || die "the converter is a package - first: tpm install tpm-convert"
+                                     exec tpm-convert "$@" ;;
+  ""|help|-h|--help)                 usage ;;
+  *) die "unknown command '$cmd' (try: tpm help)" ;;
+esac

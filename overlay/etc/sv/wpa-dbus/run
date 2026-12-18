@@ -1,0 +1,5 @@
+#!/bin/sh
+# wpa_supplicant on the system bus, for NetworkManager (timeos-services enables this when both are installed)
+exec 2>&1
+sv check dbus >/dev/null || exit 1
+exec wpa_supplicant -u -s

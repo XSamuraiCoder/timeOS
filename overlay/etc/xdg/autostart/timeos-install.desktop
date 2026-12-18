@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install timeOS
+Comment=Install this live timeOS system onto a disk or partition
+Exec=/usr/bin/timeos-install --autostart
+Terminal=false
+Icon=drive-harddisk
+Categories=System;
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,126 @@
+#!/usr/bin/python3 -I
+"""timeos-recover-gui - the window over timeos-recover: it shows what the tool reports and asks its questions."""
+import os, re, subprocess, sys, threading
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+
+TOOL = os.environ.get("TIMEOS_RECOVER_TOOL", "/usr/bin/timeos-recover")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class Recover(Gtk.Window):
+    def __init__(self, check=False):
+        super().__init__(title="Repair timeOS")
+        self.set_default_size(760, 540)
+        self.set_icon_name("system-run")
+        self.check, self.proc = check, None
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
+        self.add(box)
+        self.title = Gtk.Label(xalign=0)
+        self.title.set_markup("<span size='xx-large' weight='bold'>Repair timeOS</span>")
+        box.add(self.title)
+        self.info = Gtk.Label(xalign=0, wrap=True, label="Checks the timeOS installed on this computer: its disk, packages, "
+                              "boot menu, kernel and accounts. Safe disk and file errors are fixed at once; you are asked "
+                              "before anything else is changed.")
+        box.add(self.info)
+        row = Gtk.Box(spacing=10)
+        self.start = Gtk.Button(label="Start repair")
+        self.start.get_style_context().add_class("suggested-action")
+        self.start.connect("clicked", lambda *_: self.run())
+        row.add(self.start)
+        self.spinner = Gtk.Spinner()
+        row.add(self.spinner)
+        self.state = Gtk.Label(xalign=0)
+        row.add(self.state)
+        box.add(row)
+        self.view = Gtk.TextView(editable=False, cursor_visible=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                 left_margin=8, right_margin=8)
+        buf = self.view.get_buffer()
+        self.tags = {"ok": buf.create_tag("ok", foreground="#3fae6a"), "found": buf.create_tag("found", foreground="#d79a2b"),
+                     "fail": buf.create_tag("fail", foreground="#d9534f"), "head": buf.create_tag("head", weight=700)}
+        scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN)
+        scroll.add(self.view)
+        box.pack_start(scroll, True, True, 0)
+
+    def add_line(self, line):
+        buf = self.view.get_buffer()
+        word = line.split(None, 1)[0] if line.strip() else ""
+        tag = self.tags.get(word) or (self.tags["head"] if line[:1].isupper() else None)
+        if tag:
+            buf.insert_with_tags(buf.get_end_iter(), line + "\n", tag)
+        else:
+            buf.insert(buf.get_end_iter(), line + "\n")
+        self.view.scroll_to_mark(buf.create_mark(None, buf.get_end_iter(), False), 0, False, 0, 0)
+
+    def question(self, text, typed):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.OK_CANCEL if typed else Gtk.ButtonsType.YES_NO,
+                              text=re.sub(r"\s*\[Y/n\]\s*$", "", text).strip())
+        entry = None
+        if typed:
+            entry = Gtk.Entry()
+            d.get_content_area().add(entry)
+            d.show_all()
+        answer = d.run()
+        value = (entry.get_text() if answer == Gtk.ResponseType.OK else "") if typed else (
+            "y" if answer == Gtk.ResponseType.YES else "n")
+        d.destroy()
+        try:
+            self.proc.stdin.write(value + "\n")
+            self.proc.stdin.flush()
+        except OSError:
+            pass
+
+    def command(self):
+        args = ["--check"] if self.check else []
+        root = ["sudo", "-n"] if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0 else ["pkexec"]
+        if self.check:
+            root = []
+        return root + ["/usr/bin/env", "TIMEOS_RECOVER_GUI=1", "PATH=/usr/bin:/usr/sbin", TOOL] + args
+
+    def run(self):
+        self.start.set_sensitive(False)
+        self.view.get_buffer().set_text("")
+        self.spinner.start()
+        self.state.set_text("Working... do not turn the computer off.")
+
+        def work():
+            try:
+                self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                             stderr=subprocess.STDOUT, text=True, errors="replace")
+                for line in self.proc.stdout:
+                    line = ANSI.sub("", line.rstrip("\n"))
+                    m = re.match(r"@@(ASK|TEXT) (.*)", line)
+                    if m:
+                        GLib.idle_add(self.question, m.group(2), m.group(1) == "TEXT")
+                    else:
+                        GLib.idle_add(self.add_line, line)
+                code = self.proc.wait()
+            except OSError as e:
+                GLib.idle_add(self.add_line, str(e))
+                code = 1
+            GLib.idle_add(self.done, code)
+        threading.Thread(target=work, daemon=True).start()
+
+    def done(self, code):
+        self.proc = None
+        self.spinner.stop()
+        self.start.set_sensitive(True)
+        self.start.set_label("Run again")
+        self.state.set_text("Finished - see the summary below." if code == 0 else "Stopped with an error - see below.")
+
+    def busy(self):
+        return self.proc is not None
+
+
+def main():
+    w = Recover(check="--check" in sys.argv)
+    w.connect("delete-event", lambda *_: w.busy())    # closing would leave the disk half repaired
+    w.connect("destroy", Gtk.main_quit)
+    w.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

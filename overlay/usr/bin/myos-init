@@ -1,0 +1,313 @@
+#!/bin/bash
+# timeOS stage 2 (PID 1, on the system disk after switch_root - or in RAM when there is no disk)
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/root TERM=linux
+log() { echo "<5>init: $*" > /dev/kmsg 2>/dev/null || echo "init: $*"; }
+
+mountpoint -q /proc || mount -t proc proc /proc
+mountpoint -q /sys  || mount -t sysfs sys /sys
+mountpoint -q /dev  || mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm /tmp /run /media/cdrom
+mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620 devpts /dev/pts
+# what a session of a normal user needs: a world-writable /dev/shm and /tmp, and the control groups elogind uses
+mountpoint -q /dev/shm || mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
+chmod 1777 /tmp
+mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null
+mountpoint -q /run || mount -t tmpfs tmpfs /run
+# standard /dev links devtmpfs doesn't make (bash's <(...) needs /dev/fd)
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+[ -e /dev/stdin ] || ln -s /proc/self/fd/0 /dev/stdin
+[ -e /dev/stdout ] || ln -s /proc/self/fd/1 /dev/stdout
+[ -e /dev/stderr ] || ln -s /proc/self/fd/2 /dev/stderr
+# PID 1: keyboard signals must not stop it (Ctrl+Alt+Del arrives as SIGINT: it reboots, see the traps below)
+trap '' HUP TSTP TTIN TTOU
+# timeos.tosh on the kernel command line (the "timeOS" boot entry): tosh stands in for bash for this boot.  It is only
+# a mount over /usr/bin/bash - nothing on the disk changes, so a boot without the word (timeRecover) has the real bash.
+# Only when tosh can actually run this script; then this script starts over in it.
+if [ -n "$TIMEOS_TOSH" ]; then
+  unset TIMEOS_TOSH; log "running on tosh"
+elif grep -qw timeos.tosh /proc/cmdline 2>/dev/null; then
+  if [ -x /usr/bin/tosh ] && /usr/bin/tosh -n "$0" 2>/dev/null &&
+     [ "$(/usr/bin/tosh -c 'declare -A a=([x]=ok); echo "${a[x]}"' 2>/dev/null)" = ok ] &&
+     mount --bind /usr/bin/tosh /usr/bin/bash; then
+    TIMEOS_TOSH=1 exec /usr/bin/bash "$0" "$@"
+  fi
+  log "tosh cannot run here - staying with bash"
+fi
+cd /root
+ONDISK=; [ "$(stat -f -c %T / 2>/dev/null)" = ext2/ext3 ] && ONDISK=1
+PERSIST=$(cat /run/timeos-persist 2>/dev/null)   # live mode, changes kept on this TIMEOS partition
+log "stage 2: running from $([ -n "$ONDISK" ] && echo disk || echo RAM)"
+
+# Void's /etc/rc.conf: KEYMAP, FONT, HARDWARECLOCK (utc / localtime), TIMEZONE - written by the installer.
+# timeOS adds ZRAM=no (no compressed swap in RAM) and ZRAM_SIZE (in MB; default: half the RAM, at most 8 GB).
+KEYMAP= FONT= HARDWARECLOCK= ZRAM= ZRAM_SIZE=
+[ -r /etc/rc.conf ] && . /etc/rc.conf
+# the computer's name: /etc/hostname (set by the installer), else timeos
+h=$(tr -d ' \t\r\n' < /etc/hostname 2>/dev/null); echo "${h:-timeos}" > /proc/sys/kernel/hostname
+# the clock: the kernel read the hardware clock as UTC - Windows keeps it in local time (dual boot)
+[ -n "$HARDWARECLOCK" ] && hwclock --systz "--$HARDWARECLOCK" 2>/dev/null
+# /etc/fstab: whatever isn't mounted yet (tmpfs on /tmp, the EFI partition ...) - not network shares, the network
+# isn't up yet.  Then the swap it names.
+mount -a -t nonfs,nonfs4,nosmbfs,nocifs,noceph -O no_netdev 2>&1 | while read -r l; do log "fstab: $l"; done
+chmod 1777 /tmp
+swapon -a 2>/dev/null
+# the login records (who is logged in, last logins): the login screen and the consoles write them - without
+# /run/utmp, SDDM logged "Failed to write utmpx" at every login
+install -m 664 -g utmp /dev/null /run/utmp 2>/dev/null
+[ -e /var/log/wtmp ] || install -m 664 -g utmp /dev/null /var/log/wtmp 2>/dev/null
+
+# the CD holds the tpm package repository
+MEDIA=$(cat /run/timeos-media 2>/dev/null); MEDIADIR=$(cat /run/timeos-media-dir 2>/dev/null)   # found by stage 1
+# (an installed timeOS leaves the CD/USB alone: it doesn't need it, and the desktop would show it as a drive)
+if [ -n "$ONDISK" ]; then
+  :
+elif [ -n "$MEDIADIR" ] && [ -d "$MEDIADIR" ]; then
+  # the ISO's files copied onto a partition (kept mounted read-only by stage 1): show them where the CD would be
+  mount --bind "$MEDIADIR" /media/cdrom && log "package repository: the files on $(awk -v m="$MEDIADIR" '$2==m{print $1}' /proc/mounts) at /media/cdrom"
+else
+  [ -n "$MEDIA" ] || MEDIA=/dev/sr0
+  mount -t iso9660 -o ro "$MEDIA" /media/cdrom 2>/dev/null && log "package repository on /media/cdrom ($MEDIA)"
+fi
+
+# kernel + modules come as the tpm package "linux".  First boot: install the one matching the CD's kernel.
+KVER=$(uname -r)
+if [ -z "$ONDISK" ] && [ ! -d "/lib/modules/$KVER" ] && [ -d "/media/cdrom/modules/$KVER" ]; then
+  mkdir -p /lib/modules && ln -s "/media/cdrom/modules/$KVER" "/lib/modules/$KVER"   # live: read from the CD/USB
+fi
+if [ -n "$ONDISK" ] && [ ! -f /boot/timeos/version ] && [ -s /media/cdrom/repo/INDEX ]; then
+  log "first boot: installing the kernel package"
+  TPM_NO_PAUSE=1 tpm install -y -q linux 2>&1 | while read -r l; do log "tpm: $l"; done
+fi
+NEWK=$(awk -F'\t' '$1=="linux"{print $2}' /media/cdrom/repo/INDEX 2>/dev/null)
+OLDK=$(sed -n 's/^version=//p' /var/lib/tpm/installed/linux.info 2>/dev/null)
+# Running this image's kernel while the disk holds another kernel's package (a new ISO on an existing disk, or
+# the recovery entry): those modules don't fit the running kernel - no GPU driver, no Wi-Fi.  An older package
+# is replaced by this image's; a kernel you built yourself (or a newer one) is kept, and this boot reads its
+# modules from the boot media instead.
+if [ -n "$ONDISK" ] && [ -f /boot/timeos/version ] && [ "$(cat /boot/timeos/version)" != "$(uname -v)" ]; then
+  DKR=$(echo "$OLDK" | sed -n 's/.*-r\([0-9][0-9]*\)$/\1/p'); CDR=$(uname -v | sed -n 's/^#\([0-9][0-9]*\).*/\1/p')
+  KEEPK=; case "$OLDK" in *-local) KEEPK=1;; esac
+  if [ -n "$DKR" ] && [ -n "$CDR" ] && [ "$DKR" -gt "$CDR" ]; then KEEPK=1; fi
+  if [ -z "$KEEPK" ] && [ -n "$NEWK" ]; then
+    log "the disk's kernel package ($OLDK) is not this image's: installing $NEWK (a minute or two)"
+    TPM_NO_PAUSE=1 tpm update -q >/dev/null 2>&1
+    TPM_NO_PAUSE=1 tpm install -y -q linux 2>&1 | while read -r l; do log "tpm: $l"; done
+    OLDK=$(sed -n 's/^version=//p' /var/lib/tpm/installed/linux.info 2>/dev/null)
+  elif [ -d "/media/cdrom/modules/$KVER" ]; then
+    mkdir -p "/lib/modules/$KVER" && mount --bind "/media/cdrom/modules/$KVER" "/lib/modules/$KVER" &&
+      log "using this image's kernel modules from the boot media (the disk has kernel $OLDK)"
+  fi
+fi
+rm -f /run/timeos-note
+[ -n "$NEWK" ] && [ -n "$OLDK" ] && [ "$NEWK" != "$OLDK" ] && echo "A newer kernel is on the CD ($NEWK): tpm upgrade" > /run/timeos-note
+# Debug aid: when the boot files live on a partition (not a CD) and that partition holds a file named
+# timeos-debug, the kernel log is written next to it as timeos-boot.log - readable from Windows after a boot
+# that went wrong.  (The only case in which timeOS writes to the boot partition.)
+bootlog() {   # $1 = how far the boot got
+  [ -n "$MEDIADIR" ] && [ -f "$MEDIADIR/timeos-debug" ] || return 0
+  mount -o remount,rw "$MEDIADIR" 2>/dev/null || return 0
+  { echo "== $1"; dmesg; echo "== modules"; cat /proc/modules; } > "$MEDIADIR/timeos-boot.log" 2>/dev/null
+  sync; mount -o remount,ro "$MEDIADIR" 2>/dev/null
+}
+bootlog "stage 2 started, before loading drivers"
+SPLASH=
+try_splash() {
+  [ -z "$SPLASH" ] || return 0
+  # one started by the initramfs still looks at the initramfs (emptied by now): it cannot draw any more.  End it
+  # and start a fresh one on the real system.
+  if command -v plymouth >/dev/null && plymouth --ping 2>/dev/null; then plymouth quit 2>/dev/null; log "boot splash: restarting it on the real system"; fi
+  grep -qw splash /proc/cmdline && ! grep -qw timeos.text /proc/cmdline && command -v plymouthd >/dev/null &&
+    ls /sys/class/drm/card* >/dev/null 2>&1 || return 0
+  mkdir -p /run/plymouth
+  dbg=; grep -qw timeos.splashlog /proc/cmdline && dbg="--debug --debug-file=/run/plymouth-debug.log"
+  if plymouthd --mode=boot --pid-file=/run/plymouth/pid --attach-to-session $dbg 2>/dev/null; then
+    # a daemon that can't show the splash must not stay: it would keep the screen from the login screen
+    if plymouth show-splash 2>/dev/null; then SPLASH=1; log "boot splash started"; else log "boot splash: show-splash failed"; plymouth quit 2>/dev/null; fi
+  else
+    log "boot splash: plymouthd did not start"
+  fi
+}
+# (no early start here: plymouth only uses screens udev has marked ready, so without udev it showed nothing; the initramfs starts it early with its own udev)
+if [ -f "/lib/modules/$KVER/modules.dep" ]; then
+  echo /sbin/myos-hotplug > /proc/sys/kernel/hotplug      # devices that appear from now on
+  # devices the kernel found during boot ("coldplug"): load a driver for each one that has none yet
+  find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs -r modprobe -abq 2>/dev/null
+  log "kernel modules loaded: $(wc -l < /proc/modules)"
+  bootlog "drivers loaded"
+  # sound: the HDA driver is built in and looked for its codec's driver before the modules were reachable, so
+  # the codec got the generic one (often silent speakers on laptops).  Probe the card again now.
+  for c in /sys/bus/hdaudio/devices/*; do
+    [ "$(basename "$(readlink "$c/driver" 2>/dev/null)")" = snd_hda_codec_generic ] || continue
+    for p in /sys/bus/pci/drivers/snd_hda_intel/0000:*; do
+      [ -e "$p" ] || continue
+      echo "${p##*/}" > /sys/bus/pci/drivers/snd_hda_intel/unbind 2>/dev/null
+      echo "${p##*/}" > /sys/bus/pci/drivers/snd_hda_intel/bind 2>/dev/null
+    done
+    log "sound: probed the sound card again for its codec driver"; break
+  done
+else
+  log "no kernel modules for $KVER - only built-in drivers"
+fi
+
+# udev from here on: it names and sets up devices as they appear, loads their drivers, and keeps the device
+# database that X, NetworkManager and the sound server read (the hotplug helper above only covered the boot)
+if command -v udevd >/dev/null && ! pidof udevd >/dev/null; then
+  echo > /proc/sys/kernel/hotplug
+  udevd --daemon && udevadm trigger --action=add && udevadm settle --timeout=15
+  log "udev started"
+fi
+
+# boot splash (plymouth, theme timeos): only when the boot menu asked for it ("splash" on the kernel command line),
+# never in text mode, and only once udev has brought up the graphics driver
+try_splash       # again here when the first try (before the drivers) found no screen yet
+
+# the console keyboard layout and font (the desktop has its own setting, written by the installer too)
+[ -n "$KEYMAP" ] && { loadkeys -q "$KEYMAP" 2>/dev/null || log "keymap $KEYMAP: not found"; }
+[ -n "$FONT" ] && for t in /dev/tty[1-6]; do setfont "$FONT" -C "$t" 2>/dev/null; done
+
+# swap in RAM, compressed (zram): a full memory slows down instead of the out-of-memory killer ending programs.
+# Only when no other swap is on; ZRAM=no in /etc/rc.conf switches it off.
+if [ "$ZRAM" != no ] && [ "$(wc -l < /proc/swaps)" -le 1 ] && modprobe -q zram 2>/dev/null; then
+  memmb=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+  zmb=${ZRAM_SIZE:-$((memmb / 2))}; [ -z "$ZRAM_SIZE" ] && [ "$zmb" -gt 8192 ] && zmb=8192
+  if zdev=$(zramctl --find --size "${zmb}M" --algorithm zstd 2>/dev/null || zramctl --find --size "${zmb}M" 2>/dev/null) &&
+     mkswap -q "$zdev" >/dev/null 2>&1 && swapon -p 100 "$zdev" 2>/dev/null; then
+    log "swap: ${zmb} MB compressed in RAM ($zdev)"
+  else
+    log "swap: zram could not be set up"
+  fi
+fi
+
+# network: with NetworkManager installed, it does everything (addresses, DNS in /etc/resolv.conf).  Only without
+# it: every wired card gets an address by DHCP (VirtualBox NAT provides one); dhcpcd keeps renewing it.
+# (Both at once broke DNS: NetworkManager saw the card as set up by someone else and never wrote resolv.conf.)
+ip link set lo up 2>/dev/null
+command -v NetworkManager >/dev/null 2>&1 ||
+for n in /sys/class/net/*; do
+  i=${n##*/}
+  [ "$i" = lo ] || [ ! -e "$n/device" ] || [ -d "$n/wireless" ] && continue
+  ip link set "$i" up 2>/dev/null && dhcpcd -q -b "$i" >/dev/null 2>&1 && log "network: DHCP on $i"
+done
+
+# services, the way Void Linux runs them: runsvdir starts and supervises whatever is linked into /var/service
+# (= /etc/runit/runsvdir/default); timeos-services links in the ones that are installed - message bus, elogind,
+# NetworkManager, Bluetooth and, with a desktop installed, the login screen
+mkdir -p /run/runit/runsvdir /etc/runit/runsvdir/default
+ln -sfn /etc/runit/runsvdir/default /run/runit/runsvdir/current
+# first set everything up (accounts, configs, which services are on), THEN start the services: with kept changes
+# the login screen is already switched on from the last boot, and started first it raced the setup and failed
+[ -x /usr/bin/timeos-services ] && /usr/bin/timeos-services 2>&1 | while read -r l; do log "$l"; done
+# the splash ends here.  No --retain-splash: it leaves the console in graphics mode, and X then hangs switching to its own screen
+if [ -n "$SPLASH" ]; then
+  # with several desktops installed the start-up screen stays: the desktop chooser is drawn on it and ends it
+  if /usr/bin/timeos-desktop-menu --would-ask 2>/dev/null; then ( sleep 90; plymouth quit 2>/dev/null ) >/dev/null 2>&1 &
+  else plymouth quit 2>/dev/null; fi
+fi
+grep -qw timeos.splashlog /proc/cmdline && { cp /run/plymouth-debug.log /var/log/plymouth-debug.log 2>/dev/null; dmesg | grep -i "init:\\|drm\\|plymouth\\|splash" > /var/log/plymouth-dmesg.log 2>/dev/null; }
+runsvdir -P /etc/runit/runsvdir/default >/dev/null 2>&1 &
+RUNSVDIR=$!
+# The desktop's Shut Down / Restart go through elogind to Void's poweroff/reboot, and those ask PID 1 the runit
+# way: mark these two files and send SIGCONT.  The trap further down answers that.
+: > /run/runit/stopit; : > /run/runit/reboot; chmod 000 /run/runit/stopit /run/runit/reboot
+
+# VirtualBox guest service (time sync, shared folders under /media/sf_NAME) - when vbox-guest is installed
+if command -v VBoxService >/dev/null && [ -e /dev/vboxguest ]; then
+  VBoxService && log "VirtualBox guest service started"
+  # shared folders: VBoxService's automount passes a 'tag' option the kernel's vboxsf driver rejects - mount them here
+  sleep 1
+  # (live only: an installed timeOS mounts a shared folder when you ask - mount -t vboxsf NAME /some/folder)
+  [ -z "$ONDISK" ] && VBoxControl --nologo sharedfolder list -automount 2>/dev/null | sed -n 's/^ *[0-9][0-9]* - \([^ ]*\).*/\1/p' |
+  while read -r sf; do
+    mkdir -p "/media/sf_$sf"
+    mountpoint -q "/media/sf_$sf" || mount -t vboxsf "$sf" "/media/sf_$sf" && log "shared folder $sf on /media/sf_$sf"
+  done
+fi
+
+# the time machine's history is kept on the disk between boots.  It holds old versions of files from /root, /home
+# and /srv: readable by root only.
+TMSTATE=/var/lib/timemachine.state
+[ -f "$TMSTATE" ] && chmod 600 "$TMSTATE"
+if { [ -n "$ONDISK" ] || [ -n "$PERSIST" ]; } && [ -s "$TMSTATE" ] && [ -w /proc/timemachine_state ]; then
+  cat "$TMSTATE" > /proc/timemachine_state && log "restored time machine history"
+fi
+if [ -w /proc/timemachine ]; then
+  echo arm > /proc/timemachine && log "time machine armed" || log "time machine: arm failed"
+else
+  log "no /proc/timemachine - kernel without the time machine?"
+fi
+save_tm() { ( umask 077; cat /proc/timemachine_state > "$TMSTATE.new" 2>/dev/null ) && mv "$TMSTATE.new" "$TMSTATE"; }
+
+# Shutting down: stop the services (they get 10 seconds), then every other program (TERM, 5 seconds, then KILL),
+# save the history, switch swap off, put the clock back, unmount and flush.  The desktop's Shut Down and the
+# commands poweroff / reboot / halt all end up here (signals to PID 1, see the traps).
+going_down=
+down() {
+  [ -n "$going_down" ] && return
+  going_down=1
+  log "$1: stopping services"
+  sv -w 10 force-stop /etc/runit/runsvdir/default/* >/dev/null 2>&1
+  [ -n "$RUNSVDIR" ] && kill -HUP "$RUNSVDIR" 2>/dev/null       # runsvdir: stop supervising, end the runsv's
+  log "$1: ending the remaining programs"
+  kill -TERM -1 2>/dev/null
+  i=0; while [ $i -lt 10 ] && kill -0 -1 2>/dev/null; do sleep 0.5; i=$((i + 1)); done
+  kill -KILL -1 2>/dev/null; sleep 0.2
+  # the shutdown screen: everything else has ended, so nothing draws over it.  It stays on the display while the
+  # disks are closed (--retain-splash).  Each step has a time limit: a splash must never hold up the shutdown.
+  if grep -qw splash /proc/cmdline && ! grep -qw timeos.text /proc/cmdline && command -v plymouthd >/dev/null; then
+    mode=shutdown; [ "$1" = reboot ] && mode=reboot
+    mkdir -p /run/plymouth
+    timeout -s KILL 5 plymouthd --mode=$mode --pid-file=/run/plymouth/pid >/dev/null 2>&1
+    if timeout -s KILL 5 plymouth show-splash >/dev/null 2>&1; then log "$1: splash shown"; sleep 3; fi
+    timeout -s KILL 5 plymouth quit --retain-splash >/dev/null 2>&1
+  fi
+  if [ -n "$ONDISK" ] || [ -n "$PERSIST" ]; then save_tm; fi
+  [ -n "$HARDWARECLOCK" ] && hwclock --systohc "--$HARDWARECLOCK" 2>/dev/null
+  swapoff -a 2>/dev/null
+  sync
+  if [ -n "$PERSIST" ]; then mount -o remount,ro /run/persist 2>/dev/null; sync; fi
+  umount -l /usr/bin/bash 2>/dev/null                           # tosh mounted over bash (timeos.tosh)
+  umount -a -r -t nodevtmpfs,noproc,nosysfs,nodevpts 2>/dev/null
+  mount -o remount,ro / 2>/dev/null
+  sync
+  log "$1"
+  if [ "$1" = reboot ]; then reboot -f; else poweroff -f; fi
+  sleep 3                                              # still here: ask the kernel directly
+  if [ "$1" = reboot ]; then echo b > /proc/sysrq-trigger; else echo o > /proc/sysrq-trigger; fi
+  sleep 3; log "$1 failed"; going_down=
+}
+trap 'down poweroff' USR1 USR2
+trap 'down reboot' TERM INT
+trap 'if [ -x /run/runit/stopit ]; then if [ -x /run/runit/reboot ]; then down reboot; else down poweroff; fi; fi' CONT
+
+log "boot done"
+( sleep 15; bootlog "15 seconds after boot done" ) &
+# keep the kernel log of this boot (and the one before) where it survives a reboot: when a boot ends in a black
+# screen, start "safe graphics" and read /var/log/timeos-boot.prev.log
+if [ -n "$ONDISK" ] || [ -n "$PERSIST" ]; then
+  mkdir -p /var/log; [ -f /var/log/timeos-boot.log ] && mv -f /var/log/timeos-boot.log /var/log/timeos-boot.prev.log
+  ( umask 027; dmesg > /var/log/timeos-boot.log; sync; sleep 20; dmesg > /var/log/timeos-boot.log; sync ) &
+fi
+echo "4 4 1 7" > /proc/sys/kernel/printk   # keep kernel chatter off the login screens from now on
+
+# Logins on the text consoles are runit services (agetty) that timeos-services switched on: a login prompt on an
+# installed system, the live user logged in by itself on the live media.  No getty service at all (the small
+# system of an image without system.sfs, or timeos-services missing): a login prompt here instead - logged in
+# as root by itself only on the live media, never on an installed system.
+getty_loop() {   # $1 = terminal, rest = agetty options
+  local t=$1; shift
+  [ -c "/dev/$t" ] || return
+  while true; do
+    setsid agetty --noclear "$@" "$t" 38400 linux
+    sleep 1
+  done
+}
+if ! ls /etc/runit/runsvdir/default/ 2>/dev/null | grep -qE '^(agetty-|timeos-live-)'; then
+  if [ -z "$ONDISK" ] && [ ! -f /etc/timeos-installed ]; then
+    log "no login services: root is logged in on tty1 (live media)"
+    getty_loop tty1 --autologin root &
+  else
+    log "no login services: login prompt on tty1"
+    getty_loop tty1 &
+  fi
+fi
+while true; do wait; sleep 1; done   # init must never exit (wait returns early when a signal is handled)

@@ -1,0 +1,14 @@
+linux|linux console:\
+	:am:bs:mi:ms:xn:\
+	:co#80:li#25:\
+	:cl=\E[H\E[J:cm=\E[%i%d;%dH:ce=\E[K:cd=\E[J:\
+	:le=^H:nd=\E[C:up=\E[A:do=^J:cr=^M:ho=\E[H:\
+	:dc=\E[P:DC=\E[%dP:ic=\E[@:IC=\E[%d@:dl=\E[M:al=\E[L:\
+	:so=\E[7m:se=\E[27m:us=\E[4m:ue=\E[24m:md=\E[1m:me=\E[0m:mr=\E[7m:\
+	:ku=\E[A:kd=\E[B:kr=\E[C:kl=\E[D:kh=\E[1~:@7=\E[4~:
+vt100|vt100-compatible:\
+	:am:bs:xn:co#80:li#24:\
+	:cl=\E[H\E[J:cm=\E[%i%d;%dH:ce=\E[K:cd=\E[J:\
+	:le=^H:nd=\E[C:up=\E[A:do=^J:cr=^M:ho=\E[H:\
+	:so=\E[7m:se=\E[m:us=\E[4m:ue=\E[m:md=\E[1m:me=\E[m:\
+	:ku=\EOA:kd=\EOB:kr=\EOC:kl=\EOD:

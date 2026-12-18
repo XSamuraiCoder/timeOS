@@ -1,0 +1,64 @@
+#!/bin/bash
+# tpm kernel - build the timeOS kernel on timeOS itself and install it as the "linux" package.
+#   tpm kernel build       unpack (first time), patch, compile, package, install
+#   tpm kernel config      change kernel options (make menuconfig), then: tpm kernel build
+#   tpm kernel clean       remove the build folder
+# Needs: tpm install linux-source   (pulls in devel: gcc, make ...)
+SRC=/usr/src/timeos
+W=${TPM_KERNEL_DIR:-/usr/src/timeos/build}
+die() { echo "E: $*" >&2; exit 1; }
+
+prepare() {
+  [ -f "$SRC/linux.tar.xz" ] || die "no kernel source - first: tpm install linux-source"
+  command -v gcc >/dev/null && command -v make >/dev/null || die "no compiler - first: tpm install devel"
+  if [ ! -f "$W/Makefile" ]; then
+    echo "Unpacking kernel source into $W ..."
+    mkdir -p "$W" && tar -xJf "$SRC/linux.tar.xz" -C "$W" --strip-components=1 || die "unpacking failed (disk full?)"
+  fi
+  cd "$W" || exit 1
+  if [ ! -f .timeos-patched ]; then
+    echo "Adding the time machine ..."
+    patch -s -p1 < "$SRC/timeos.patch" || die "the time machine patch does not apply"
+    touch .timeos-patched
+  fi
+  cp "$SRC/timemachine.c" fs/timemachine.c; cp "$SRC/timemachine.h" include/linux/timemachine.h
+  [ -f .config ] || cp "$SRC/config" .config
+  make -s olddefconfig
+}
+
+build() {
+  prepare
+  local n=$(nproc) last
+  echo "Compiling with $n CPU(s). A full build in a VM can take many hours; later builds only redo what changed."
+  last=$(cat .timeos-files 2>/dev/null)
+  ( while sleep 5; do printf '\r  compiled %s%s files ' "$(grep -c '^  CC' build.log)" "${last:+ / ~$last}"; done ) &
+  local prog=$!
+  if ! make -j"$n" bzImage modules > build.log 2>&1; then
+    kill $prog; echo; grep -E 'error:|Error [0-9]' build.log | head -20; die "kernel build failed (log: $W/build.log)"
+  fi
+  kill $prog; echo; grep -c '^  CC' build.log > .timeos-files
+
+  local kver rel uts p
+  kver=$(cat include/config/kernel.release); rel=$(cat .version)
+  uts=$(sed -n 's/^#define UTS_VERSION "\(.*\)"/\1/p' include/generated/utsversion.h)
+  p=$(mktemp -d /tmp/tpm-kernel.XXXXXX)
+  mkdir -p "$p/files/boot/timeos" "$p/scripts"
+  cp arch/x86/boot/bzImage "$p/files/boot/timeos/vmlinuz"
+  echo "$uts" > "$p/files/boot/timeos/version"; echo "$kver" > "$p/files/boot/timeos/release"
+  echo "Installing modules into the package ..."
+  make -s INSTALL_MOD_PATH="$p/files" INSTALL_MOD_STRIP=1 modules_install || die "modules_install failed"
+  rm -f "$p/files/lib/modules/$kver/build" "$p/files/lib/modules/$kver/source"
+  printf 'name=linux\nversion=%s-r%s-local\ndesc="the timeOS kernel %s, built on this machine"\n' "$kver" "$rel" "$kver" > "$p/PKGINFO"
+  printf '#!/bin/sh\ndepmod -a %s 2>/dev/null\n' "$kver" > "$p/scripts/post-install"
+  mkdir -p /var/cache/tpm
+  (cd /var/cache/tpm && tpm build "$p") || die "packaging failed"
+  rm -rf "$p"
+  tpm install "/var/cache/tpm/linux-$kver-r$rel-local.tpm"
+}
+
+case "$1" in
+  build)  build ;;
+  config) prepare; make menuconfig && echo "saved - now: tpm kernel build" ;;
+  clean)  rm -rf "$W" && echo "removed $W" ;;
+  *) sed -n '2,7s/^# \{0,1\}//p' "$0" ;;
+esac
