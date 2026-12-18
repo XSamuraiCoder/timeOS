@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>timeOS</title>
+<meta name="description" content="A Linux system with a file system time machine in the kernel.">
+<link rel="icon" href="logo.svg">
+<style>
+body{margin:0 auto;padding:28px 18px 60px;max-width:46em;background:#fff;color:#1c1c1c;font:16px/1.55 "DejaVu Serif",Georgia,serif}
+h1{font-size:28px;margin:0}
+h2{font-size:19px;margin:2.2em 0 .6em;border-bottom:1px solid #ccc;padding-bottom:3px}
+a{color:#0645ad}
+a:visited{color:#5a3696}
+nav{margin:6px 0 24px;font-size:15px}
+pre,code{font:14px/1.5 "DejaVu Sans Mono",Menlo,Consolas,monospace}
+pre{background:#f4f4f2;border:1px solid #ddd;padding:10px 12px;overflow-x:auto}
+img.shot{width:100%;height:auto;border:1px solid #999}
+figure{margin:1.4em 0}
+figcaption{font-size:14px;color:#555}
+table{border-collapse:collapse}
+td{padding:2px 16px 2px 0;vertical-align:top}
+footer{margin-top:3em;font-size:14px;color:#555;border-top:1px solid #ccc;padding-top:8px}
+@media (prefers-color-scheme:dark){body{background:#161616;color:#ddd}a{color:#8ab4f8}a:visited{color:#c3a6ff}pre{background:#202020;border-color:#333}h2,footer{border-color:#3a3a3a}figcaption,footer{color:#999}}
+</style>
+</head>
+<body>
+<h1>timeOS</h1>
+<nav><a href="#download">Download</a> · <a href="#commands">Commands</a> · <a href="https://github.com/XSamuraiCoder/timeOS">Source</a> · <a href="https://github.com/XSamuraiCoder/timeos-kernel">Kernel</a></nav>
+
+<p>timeOS is a Linux system that keeps the history of your files. The kernel records changes, so if you delete or overwrite something you can get it back with <code>undo</code>.</p>
+<p>It is a personal project. It uses Linux 7.3 with a time machine patch, KDE Plasma, packages built from Void Linux, and its own package manager, <code>tpm</code>.</p>
+
+<figure>
+<img class="shot" src="desktop.png" width="1024" height="768" alt="KDE Plasma desktop with the timeOS installer open">
+<figcaption>The live system running from the ISO in a virtual machine.</figcaption>
+</figure>
+
+<h2 id="download">Download</h2>
+<p><a href="https://pub-7dd6e3d0ac2d456ebe728136e10e2fe7.r2.dev/iso/timeos-2026.12.17.iso">timeos-2026.12.17.iso</a> (2.4 GB, x86_64, BIOS or UEFI). Older and newer versions are listed under <a href="https://github.com/XSamuraiCoder/timeOS/releases">releases</a>.</p>
+<pre>SHA-256:
+baa19b19f1b04f1f6842ca83a4a3679cd3e169f0b5b33703d2e5eb96b08ba789</pre>
+<p>Write it to a USB stick. This erases the stick, so check that <code>/dev/sdX</code> is the right device.</p>
+<pre>sudo dd if=timeos-2026.12.17.iso of=/dev/sdX bs=4M status=progress conv=fsync</pre>
+<p>Turn Secure Boot off; nothing is signed.</p>
+<p><b>This release is early.</b> I have only booted it in a virtual machine, as far as the desktop and installer. Installing from it and running it on real hardware have not been tested. Back up anything you care about.</p>
+
+<h2 id="commands">Commands</h2>
+<table>
+<tr><td><code>undo</code>, <code>redo</code></td><td>step back or forward, one command at a time</td></tr>
+<tr><td><code>rewind 30s</code></td><td>put everything back to how it was 30 seconds ago</td></tr>
+<tr><td><code>timeline</code>, <code>changes</code></td><td>what happened, by step or by file</td></tr>
+<tr><td><code>history FILE</code></td><td>saved versions of a file; <code>restore FILE #2</code> brings one back</td></tr>
+<tr><td><code>trash</code>, <code>undelete FILE</code></td><td>removed files that can still be recovered</td></tr>
+<tr><td><code>mark NAME</code>, <code>goto NAME</code></td><td>save points for the whole file system</td></tr>
+<tr><td><code>protect FILE</code></td><td>refuse changes until <code>unprotect</code></td></tr>
+</table>
+
+<h2>What else is included</h2>
+<ul>
+<li><code>tpm</code>: install, upgrade and remove packages. <code>tpm undo</code> reverses the last change.</li>
+<li>KDE Plasma by default. XFCE, Cinnamon, LXQt and GNOME can be added with <code>tpm group install</code>.</li>
+<li><code>tshell</code>, a terminal with tabs, split views and pictures in the shell.</li>
+<li>timeRecover, a repair system for broken packages or a broken boot.</li>
+</ul>
+
+<footer>The kernel is GPL-2.0. Packages keep their own licences; most come from <a href="https://github.com/void-linux/void-packages">void-packages</a>.</footer>
+</body>
+</html>
