@@ -16,8 +16,12 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -qy qemu-system-x86 imagemagick
           sudo chmod 666 /dev/kvm || true
           df -h /
+      - name: Get the live kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download live-7.3.8-r1 -R XSamuraiCoder/timeos-kernel -p 'linux-*.tpm' -p SHA256SUMS -D kernel && (cd kernel && sha256sum -c SHA256SUMS)
       - name: Build
-        run: sudo ./build-live.sh --release "$PWD/out"
+        run: sudo LIVE_KERNEL_TPM="$PWD/kernel/linux-7.3.8-r1.tpm" ./build-live.sh --release "$PWD/out"
       - name: Check the size
         run: |
           cd out

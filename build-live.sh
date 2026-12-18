@@ -27,6 +27,8 @@ if [ ! -x "$R/usr/bin/bash" ]; then
   # the boot scripts, services and shell setup of timeOS (the installer goes in with its package, in the layers)
   tar -C "$here/overlay" --owner=0 --group=0 --exclude=./init --exclude=./root --exclude=./etc/tpm/sources.list --exclude=./etc/sudoers.d \
       --exclude='./usr/bin/timeos-install*' --exclude='*/timeos-install.desktop' -cf - . | tar -C "$R" --no-same-owner -xf -
+  # the live kernel is not in the repository: LIVE_KERNEL_TPM is its package (the ISO workflow downloads it)
+  [ -z "${LIVE_KERNEL_TPM:-}" ] || tar -xzf "$LIVE_KERNEL_TPM" -C "$R" --strip-components=1 --no-same-owner files
   [ -e "$R/etc/resolv.conf" ] || [ -L "$R/etc/resolv.conf" ] || : > "$R/etc/resolv.conf"   # a place to mount the host's while installing
 elif [ -n "$update" ]; then
   echo "== upgrading the root filesystem from the repository"
@@ -127,7 +129,7 @@ for fl in ${only:-live recover}; do start layer_sfs $fl; done
 for j in $jobs; do wait $j || { echo "build failed"; exit 1; }; done
 [ -z "$only" ] || { chown -R "${SUDO_USER:-root}": "$OUT"; ls -l "$OUT"/recover*.sfs; exit 0; }
 # the kernel installed in the image (its modules are there), else this machine's
-kernel=${TIMEOS_KERNEL:-$(ls "$R"/boot/vmlinuz-*-timeos* 2>/dev/null | sort -V | tail -n1)}
+kernel=${TIMEOS_KERNEL:-$( [ -f "$R/boot/timeos/vmlinuz" ] && echo "$R/boot/timeos/vmlinuz" || ls "$R"/boot/vmlinuz-*-timeos* 2>/dev/null | sort -V | tail -n1)}
 [ -n "$kernel" ] || kernel=$(ls /boot/vmlinuz-*-timeos | sort -V | tail -n1)
 cp "$kernel" "$OUT/boot/bzImage"
 
