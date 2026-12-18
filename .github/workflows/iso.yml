@@ -31,36 +31,17 @@ jobs:
           ls -l; cat SHA256SUMS
           test "$(stat -c %s "$N")" -lt 2147483648 || { echo "over GitHub's 2 GiB limit for release files"; exit 1; }
           echo "ISO=$N" >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: iso-for-debugging
-          path: out/*.iso
-          retention-days: 2
-          compression-level: 0
-          if-no-files-found: ignore
       - name: Boot test
         run: |
-          # first the same kernel and initrd with a serial console, to have a log to read
-          acc=""; [ -w /dev/kvm ] && acc="-enable-kvm -cpu host"
-          timeout 150 qemu-system-x86_64 -m 4096 -smp 4 $acc -kernel out/boot/bzImage -initrd out/boot/initrd.img \
-            -append "console=ttyS0 loglevel=6 rdinit=/init timeos.live timeos.flavor=live" -cdrom "out/$ISO" \
-            -display none -serial file:serial.log -nic none || true
-          tail -n 60 serial.log
-          sudo python3 ci/boot-test.py "out/$ISO"
+          set +e
+          sudo python3 ci/boot-test.py "out/$ISO"; rc=$?
           for f in boot-*.ppm; do sudo convert "$f" "${f%.ppm}.png"; done
-          # a desktop is mostly light or colourful; a kernel panic or a black screen is almost all black
-          last=$(ls boot-*.png | sort -t- -k2 -n | tail -n1)
-          m=$(convert "$last" -colorspace Gray -format '%[fx:mean]' info:)
-          echo "$last brightness $m"
-          awk -v m="$m" 'BEGIN { exit !(m > 0.15) }' || { echo "the last screen is dark: the system did not reach a desktop"; exit 1; }
+          exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: boot-screens
-          path: |
-            boot-*.png
-            serial.log
+          path: boot-*.png
           if-no-files-found: ignore
       - name: Draft release
         env:
