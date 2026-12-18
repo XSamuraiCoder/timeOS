@@ -24,6 +24,7 @@ started=$SECONDS
 if [ ! -x "$R/usr/bin/bash" ]; then
   echo "== making the root filesystem from the repository (the first build only)"
   python3 -I "$here/mkrootfs-mini.py" "$R" $(grep -v '^#' "$here/iso-packages.list")
+  [ -e "$R/etc/resolv.conf" ] || [ -L "$R/etc/resolv.conf" ] || : > "$R/etc/resolv.conf"   # a place to mount the host's while installing
 elif [ -n "$update" ]; then
   echo "== upgrading the root filesystem from the repository"
   unshare -m -p --fork --propagation private /bin/sh -ec '
