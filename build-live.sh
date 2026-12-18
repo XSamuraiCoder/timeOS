@@ -95,7 +95,7 @@ layer_sfs() {
       chown -R timeos: /home/timeos"
     cp -a $L/port-files/. $L/root/ && chroot $L/root /usr/bin/chown -R timeos: /home/timeos
   ' layer "$R" "$L" "$tools_in" > "$W/$fl.log" 2>&1 || { tail -n 15 "$W/$fl.log"; exit 1; }
-  for t in $tools_in; do [ -e "$L/up/usr/bin/timeos-$t" ] || { echo "timeos-$t did not get installed, see $W/$fl.log"; exit 1; }; done
+  for t in $tools_in; do [ -e "$L/up/usr/bin/timeos-$t" ] || { echo "timeos-$t did not get installed:"; tail -n 40 "$W/$fl.log"; ls -l "$L/pkg"; exit 1; }; done
   # (recover-apps.sfs, with this PC's apps, is for this PC only: the ISO carries the plain one)
   out=$fl; [ $fl = recover ] && [ -n "$apps" ] && out=recover-apps
   pack "$L/up" $out.sfs; rm -rf "$L"
