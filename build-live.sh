@@ -3,7 +3,7 @@
 #   boot/bzImage boot/initrd.img system.sfs   shared by both
 #   timeos-live.iso                 both, on one disc with a boot menu (when the Void tool root is there)
 #   live.sfs                        + timeos-install and timeos-recover   (timeos.flavor=live; saves nothing)
-#   recover.sfs                     + timeos-recover   (timeos.flavor=recover; with timeos.save it keeps changes)
+#   (no recover.sfs: the installer has a repair button; an installed system gets this live layer as its timeRecover)
 # build-live.sh --recover [OUTDIR]: the quick way, only recover.sfs (system.sfs and the rest stay as they are).
 # This PC's copied files (port-this-pc.sh) are left out unless --port-files is given: they gave a black screen.
 # Compression is zstd 3; --fast: level 1; --small: level 12, about 4% smaller and 8 times slower (for releases).
@@ -98,7 +98,7 @@ layer_sfs() {
       fi
       # shortcuts on the live desktop
       mkdir -p /home/timeos/Desktop
-      for t in $3; do install -m755 /usr/share/applications/timeos-\$t.desktop /home/timeos/Desktop/; done
+      for t in $3; do [ \$t = recover ] || install -m755 /usr/share/applications/timeos-\$t.desktop /home/timeos/Desktop/; done
       chown -R timeos: /home/timeos"
     cp -a $L/port-files/. $L/root/ && chroot $L/root /usr/bin/chown -R timeos: /home/timeos
   ' layer "$R" "$L" "$tools_in" > "$W/$fl.log" 2>&1 || { tail -n 15 "$W/$fl.log"; exit 1; }
@@ -126,7 +126,7 @@ echo "$key" > "$W/initrd.key"
 jobs=
 start() { "$@" & jobs="$jobs $!"; }
 if [ -z "$only" ]; then start system_sfs; start initrd_img; fi
-for fl in ${only:-live recover}; do start layer_sfs $fl; done
+for fl in ${only:-live}; do start layer_sfs $fl; done
 for j in $jobs; do wait $j || { echo "build failed"; exit 1; }; done
 [ -z "$only" ] || { chown -R "${SUDO_USER:-root}": "$OUT"; ls -l "$OUT"/recover*.sfs; exit 0; }
 # the kernel installed in the image (its modules are there), else this machine's
@@ -140,7 +140,7 @@ if [ -x "$V/usr/bin/grub-mkrescue" ]; then
   echo "== timeos-live.iso"
   I=$W/iso; rm -rf "$I" "$OUT/timeos-live.iso"; mkdir -p "$I/boot/grub"
   ln "$OUT/boot/bzImage" "$OUT/boot/initrd.img" "$I/boot/" 2>/dev/null || cp "$OUT/boot/bzImage" "$OUT/boot/initrd.img" "$I/boot/"
-  for f in system.sfs live.sfs recover.sfs; do ln "$OUT/$f" "$I/" 2>/dev/null || cp "$OUT/$f" "$I/"; done
+  for f in system.sfs live.sfs; do ln "$OUT/$f" "$I/" 2>/dev/null || cp "$OUT/$f" "$I/"; done
   { printf 'set timeout=10\nset default=0\n'
     for e in "timeOS live|quiet splash" "timeOS live (safe graphics)|nomodeset"; do
       printf 'menuentry "%s" {\n    linux /boot/bzImage console=tty0 loglevel=3 rdinit=/init timeos.live timeos.flavor=live %s\n    initrd /boot/initrd.img\n}\n' "${e%|*}" "${e#*|}"

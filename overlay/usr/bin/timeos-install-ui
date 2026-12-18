@@ -418,6 +418,12 @@ class Installer(Gtk.Window):
                        "replaced by your own account; your files from the live session move into it.\n\n"
                        "<b>Before you begin:</b> back up anything important on the disk you are going to use.")
         p.pack_start(txt, False, False, 0)
+        # an installed timeOS that does not work any more: the repair tool (what the timeRecover boot entry runs)
+        fix = Gtk.Button(label="Repair an installed timeOS instead...")
+        fix.set_halign(Gtk.Align.START); fix.set_margin_top(14)
+        fix.set_tooltip_text("Fixes packages, the file system, the boot menu and the account files of the timeOS on your disk")
+        fix.connect("clicked", lambda *_: subprocess.Popen(["timeos-recover-gui"]))
+        p.pack_start(fix, False, False, 0)
         return p
 
     def page_lang(self):

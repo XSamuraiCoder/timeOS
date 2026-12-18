@@ -14,7 +14,7 @@ Write it to a USB stick (this erases the stick; replace `/dev/sdX`):
     sudo dd if=timeos-2026.12.18.iso of=/dev/sdX bs=4M status=progress conv=fsync
 
 Turn Secure Boot off: the boot loader and kernel are not signed.
-The live system opens with the installer and a repair tool on the desktop, and saves nothing.
+The live system opens with the installer, which also has a repair mode for an installed timeOS, and saves nothing.
 
 **This is early software.** The ISO has been boot-tested in a virtual machine, up to the desktop and installer.
 Installing from it, and booting it on real hardware, have not been tested for this release. Back up first.

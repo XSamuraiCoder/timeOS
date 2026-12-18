@@ -15,6 +15,7 @@
 # Otherwise the terminal is used.  'timeos-install --text' forces the terminal.
 if [ "$1" = --autostart ]; then
   grep -qw timeos.live /proc/cmdline || exit 0
+  grep -qw timeos.dir=timerecover /proc/cmdline && exec timeos-recover-gui    # the installed system's timeRecover entry: the repair tool, not the installer
   shift
 fi
 RUN=
@@ -363,13 +364,15 @@ mkdir -p "$T/boot/grub"
 # It loads into memory when started, so it can repair this very disk - and it needs nothing of the installed system
 # to work, so it still starts when that one locks everyone out.
 RSRC=
-for d in "${MEDIADIR:-$BOOTSRC}" "$BOOTSRC" /run/media; do [ -f "$d/system.sfs" ] && [ -f "$d/recover.sfs" ] && { RSRC=$d; break; }; done
+# (the boot media has no recover.sfs of its own: the live layer, which holds the repair tool, serves as one)
+for d in "${MEDIADIR:-$BOOTSRC}" "$BOOTSRC" /run/media; do [ -f "$d/system.sfs" ] && { [ -f "$d/recover.sfs" ] || [ -f "$d/live.sfs" ]; } && { RSRC=$d; break; }; done
 if [ -n "$RSRC" ]; then
+  RLAYER=$RSRC/recover.sfs; [ -f "$RLAYER" ] || RLAYER=$RSRC/live.sfs
   say "adding timeRecover ..."
-  mkdir -p "$T/timerecover" && cp "$RSRC/system.sfs" "$RSRC/recover.sfs" "$BOOTSRC/boot/bzImage" "$BOOTSRC/boot/initrd.img" "$T/timerecover/" &&
+  mkdir -p "$T/timerecover" && cp "$RSRC/system.sfs" "$BOOTSRC/boot/bzImage" "$BOOTSRC/boot/initrd.img" "$T/timerecover/" && cp "$RLAYER" "$T/timerecover/recover.sfs" &&
     printf 'menuentry "timeRecover" {\n    linux /timerecover/bzImage console=tty0 loglevel=4 rdinit=/init timeos.live timeos.flavor=recover timeos.dir=timerecover quiet splash\n    initrd /timerecover/initrd.img\n}\n' >> "$T/boot/grub/grub.cfg" ||
     { say "${RED}note:${R} timeRecover could not be added (not enough space?)"; rm -rf "$T/timerecover"; }
-else say "${RED}note:${R} this boot media has no recover.sfs - timeRecover is not added"; fi
+else say "${RED}note:${R} this boot media has no system image to copy - timeRecover is not added"; fi
 HOW=
 if [ -n "$ESP" ]; then
   mount "$ESP" "$E" || die "cannot mount the EFI partition $ESP"
