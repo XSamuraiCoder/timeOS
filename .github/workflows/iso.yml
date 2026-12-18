@@ -29,6 +29,12 @@ jobs:
           echo "ISO=$N" >> "$GITHUB_ENV"
       - name: Boot test
         run: |
+          # first the same kernel and initrd with a serial console, to have a log to read
+          acc=""; [ -w /dev/kvm ] && acc="-enable-kvm -cpu host"
+          timeout 150 qemu-system-x86_64 -m 4096 -smp 4 $acc -kernel out/boot/bzImage -initrd out/boot/initrd.img \
+            -append "console=ttyS0 loglevel=6 rdinit=/init timeos.live timeos.flavor=live" -cdrom "out/$ISO" \
+            -display none -serial file:serial.log -nic none || true
+          tail -n 60 serial.log
           sudo python3 ci/boot-test.py "out/$ISO"
           for f in boot-*.ppm; do sudo convert "$f" "${f%.ppm}.png"; done
           # a desktop is mostly light or colourful; a kernel panic or a black screen is almost all black
@@ -40,7 +46,9 @@ jobs:
         if: always()
         with:
           name: boot-screens
-          path: boot-*.png
+          path: |
+            boot-*.png
+            serial.log
           if-no-files-found: ignore
       - name: Draft release
         env:
